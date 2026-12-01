@@ -91,6 +91,8 @@ jobs:
           version=$(tr -d '[:space:]' < src/tools/ci/rust-version)
           echo "upstream pins rust $version"
           rustup toolchain install "$version" --profile minimal
+          # A minimal profile has no clippy; the lint step below runs it.
+          rustup component add --toolchain "$version" clippy
           rustc +"$version" --version
           cargo +"$version" --version
           echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
