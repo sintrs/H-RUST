@@ -1,36 +1,43 @@
-# 自己编本体 + 打 offline-account.patch，产出可以直接替换进离线包的二进制。
+# 自己编本体 + 打 offline-account.patch，产出可以**直接覆盖进官方离线包**的客户端运行时。
 #
-# 为什么现在才可能有这条链：探针（probe-game-build.yml，run 46588242415）证明公开源码
-# 能在 GitHub 托管 runner 上编出 sunrise-official，14 分钟，最高 GLIBC 2.35。
+# 走的是上游自己的 `tools/prebuilt_game.py build`，不是 `cargo build`。原因是产物形态：
+# 官方版本目录（data/versions/<tag>/）里躺的不是单体可执行文件，而是
 #
-# 产出平铺在一个 tar.gz 里（不套壳目录），解开直接覆盖到
-# <离线包>/data/versions/<tag>/ 下的同名文件即可 —— 那个目录里本来就躺着官方的这一套。
+#     sunrise-client                7.7 KB     ← 壳，dlopen 下面这些
+#     libsunrise_mod_host.so        162 MB     ← 游戏本体 + native mod host
+#     libsunrise_official.so        654 KB     ← 游戏逻辑（补丁改的四处就在这里）
+#     libsunrise_core.so / libsunrise_mod_runtime.so / libmod_api.so / libmod_vocab.so
+#     libstd-<hash>.so / libcrc_fast-<hash>.so
 #
-#   sunrise-client        ← 由 sunrise-official 改名而来（上游 game-build.yml 同款做法）
-#   sunrise-ctl
-#   sunrise-prepare
-#   sunrise-server
-#   sunrise-port-pack
-#   sunrise-native-mods/<id>/   ← 程序内置的 controllers / video-plus 的包（只有 toml 和素材）
+# `cargo build -p sunrise-official` 出的是一个 145 MB 单体 bin —— 里面没有
+# native-mods.json / libmod_ 那套加载逻辑，实测第三方 native mod 一个都不加载。探针
+# run 46645391583 已证明 prebuilt 这条路能编出官方同款布局：162,369,712 B 的 host、
+# libstd 哈希逐字节同名（7e719de9c4abc98f）。
 #
-# 最后那个目录不能少：sunrise-official 启动时会去程序旁边找它，缺了直接退出，窗口都不开。
+# 为什么钉 ba1f24e（2026-11-26）而不是更新的 commit：
+# 每个 native mod 的 identity 里记着它是对哪个 build、哪个 rustc 编的，加载时严格比较
+# （native_libraries.rs: `identity.build != GAME_BUILD_ID || identity.rust != RUSTC_VERSION`，
+# 另有一条要求 mod 的 libstd 与本体的 libstd 是同一个文件）。官方那三个 mod
+# （frontier 1.0.4 / supercam 1.0.3 / dynamicfps 0.5.5）只有这一版，所以跑它们的本体必须
+# 由这个 commit + rust 1.99.1 编出来。换 build 就得连 mod 一起重编。
 #
-# 先过一道闸：`cargo tree -p sunrise-official -i <crate>`。补丁改的是三个 gameplay crate
-# （sunrise-gameplay-common / sunrise-client-gameplay / sunrise-gameplay），本体是
-# crates/sunrise-official，两者靠 sunrise-game 的 feature 连起来。要是这棵树里没有它们，
-# 补丁永远进不了产物 —— 那就在编译前就失败，别浪费 15 分钟。
+# 补丁会改源码，commit sha 必然变，GAME_BUILD_ID 跟着变，mod 就全拒载 —— 所以这里把
+# prebuilt_game.py 里写死 head() 的两处（烘焙进二进制的 SUNRISE_GAME_BUILD_ID、以及
+# sunrise-prebuilt.json 的 commit）都改成「环境变量优先」，再显式传上游那版 commit。
+# 身份声明保持真实：产物与上游该 commit 只差补丁那四处。
 #
-# 上游 ref 默认钉 fba938d（2026-11-30）。上游一周挪过两次这些文件，跟着分支跑等于每几天
-# 重写一次补丁；要升级时手动传 ref，失败也是自己的事。
+# 包内平铺（不套壳目录），解开覆盖到 <离线包>/data/versions/<tag>/ 即可。只放客户端运行时；
+# sunrise-server / sunrise-ctl / sunrise-prepare / sunrise-port-pack、native mod 二进制与
+# native-mods.json 都不动 —— 补丁只改 sunrise-client 这个 crate，其余留给官方。
 name: Build patched game binaries
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: '上游分支、tag 或 commit（默认钉在 fba938d）'
+        description: '上游 commit（默认 ba1f24e：官方 native mod 就是按它编的，必须是完整 sha）'
         type: string
-        default: 'fba938df5801a4826731fb654080d0c632963496'
+        default: 'ba1f24e4ad41246b558230aa665539dc768b1287'
       publish:
         description: '发到滚动 Release sunrise-patched（旧附件会被替换）'
         type: boolean
@@ -50,41 +57,65 @@ env:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch upstream and apply the patch
+      - name: Fetch the pinned commit and make it a local git repo
         env:
-          REF: ${{ inputs.ref || 'fba938df5801a4826731fb654080d0c632963496' }}
+          REF: ${{ inputs.ref || 'ba1f24e4ad41246b558230aa665539dc768b1287' }}
         run: |
           set -euo pipefail
-          echo "ref=$REF" >> "$GITHUB_ENV"
-          curl -fsSL --retry 3 -o upstream.tar.gz \
-            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${REF}"
-          mkdir -p src
-          tar -xzf upstream.tar.gz -C src --strip-components=1 --no-same-owner --touch
-          # `patch`, not `git apply`: src/ is inside the checked-out repo, and git resolves
-          # the patch's paths against the repo root from there -- it prints "Skipping patch"
-          # and returns 0, which is how the patch check stayed green against unpatched source.
-          if ! patch -p1 -d src --dry-run --forward --no-backup-if-mismatch < "$PATCH"; then
-            echo "::error::the patch no longer applies to upstream -- rebase $PATCH"
+          # 必须给出完整 sha：这个 sha 会被当成 build identity 烘焙进二进制，写成分支名或
+          # 简写会让 mod 的 identity 对不上（mod 记的是完整 40 位）。
+          if ! [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ref must be a full 40-char commit sha, got '$REF'"
             exit 1
           fi
-          patch -p1 -d src --forward --no-backup-if-mismatch < "$PATCH"
-          # 补丁贴上没有，用标记数说话：四处 OFFLINE-PATCH，一个不多一个不少。
-          marks=$(grep -rc "OFFLINE-PATCH" \
-            src/crates/sunrise-gameplay-common/src/game/interface/developer_launch.rs \
-            src/crates/sunrise-client-gameplay/src/game/interface/developer_launch_client.rs \
-            src/crates/sunrise-gameplay/src/game/interface/developer_launch_server.rs \
-            src/crates/sunrise-gameplay/src/game/world/integrated.rs | awk -F: '{s+=$2} END {print s}')
-          echo "OFFLINE-PATCH markers: $marks"
-          test "$marks" = "4" || { echo "::error::expected 4 OFFLINE-PATCH markers, got $marks"; exit 1; }
+          echo "BUILD_ID=$REF" >> "$GITHUB_ENV"
+          # 为什么不 `git clone`：上游带全历史几个 GB，GitHub 也不保证能按裸 sha fetch。
+          # codeload 的 tarball 就是该 commit 的树，解出来自己 git init + commit 一次，
+          # `git archive HEAD` 照样能用 —— prebuilt_game.py 的 stage() 只要求源码在一个
+          # git 仓库里，不要求那是不是上游的 sha（身份由环境变量显式给出）。
+          curl -fsSL --retry 3 -o upstream.tar.gz \
+            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${REF}"
+          mkdir -p upstream
+          tar -xzf upstream.tar.gz -C upstream --strip-components=1 --no-same-owner --touch
+          echo "files: $(find upstream -type f | wc -l)"
+          echo "rust pin: $(tr -d '[:space:]' < upstream/tools/ci/rust-version)"
 
-      - name: Rust toolchain (upstream's pin, not stable)
+      - name: Apply the patch and commit it
         run: |
           set -euo pipefail
-          version=$(tr -d '[:space:]' < src/tools/ci/rust-version)
+          P="$(pwd)/$PATCH"
+          # `patch`, not `git apply`: upstream/ 在已 checkout 的仓库里，git 会按仓库根解析
+          # 补丁里的路径，打印 "Skipping patch" 然后返回 0 —— 那就是假绿。
+          if ! patch -p1 -d upstream --dry-run --forward --no-backup-if-mismatch < "$P"; then
+            echo "::error::the patch no longer applies to this commit -- rebase $PATCH"
+            exit 1
+          fi
+          patch -p1 -d upstream --forward --no-backup-if-mismatch < "$P"
+          # 补丁贴上没有，用标记数说话：四处 OFFLINE-PATCH，一个不多一个不少。
+          marks=$(grep -rc "OFFLINE-PATCH" \
+            upstream/crates/sunrise-client/src/game/interface/developer_launch.rs \
+            upstream/crates/sunrise-client/src/game/world/integrated.rs | awk -F: '{s+=$2} END {print s}')
+          echo "OFFLINE-PATCH markers: $marks"
+          test "$marks" = "4" || { echo "::error::expected 4 OFFLINE-PATCH markers, got $marks"; exit 1; }
+          # 这个 commit 上四处拒绝都在 sunrise-client 一个 crate 里，所以补丁最终只落在
+          # libsunrise_official.so 上，别的 .so 只是为了整体自洽才一起发。
+          cd upstream
+          git init -q
+          git add -A -f .
+          git -c user.email=ci@h-rust.invalid -c user.name=h-rust \
+            commit -q -m "offline-account.patch on top of $BUILD_ID"
+          echo "patched commit: $(git rev-parse HEAD)"
+
+      - name: Rust toolchain (upstream's pin, not stable)
+        # 不是 stable：mod 的 identity 里还记着 rustc 版本（1.99.1），加载时要与本体的
+        # RUSTC_VERSION 逐字相等，并且两端必须共用同一个 libstd-<hash>.so。
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < upstream/tools/ci/rust-version)
           echo "upstream pins rust $version"
           curl -fsSL --retry 3 https://sh.rustup.rs -o rustup.sh
           sh rustup.sh -y --profile minimal --default-toolchain none
@@ -97,105 +128,132 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
 
-      - name: Does the game even contain the patched crates
-        # 这是整条链的前提：没有这一条，编出来的二进制和官方的没有区别。
-        run: |
-          set -euo pipefail
-          . "$HOME/.cargo/env"
-          cd src
-          # 只查补丁真正改到的三个 crate。sunrise-client 不再是补丁的目标（它现在只被
-          # 这几个 crate 调用），把它也列进来只会在依赖形状变化时给出无关的假失败。
-          for crate in sunrise-gameplay-common sunrise-client-gameplay sunrise-gameplay; do
-            if ! cargo tree -p sunrise-official -i "$crate" --edges normal > /dev/null; then
-              echo "::error::sunrise-official does not pull in $crate -- the patch cannot reach the binary"
-              exit 1
-            fi
-            echo "$crate is in the tree"
-          done
+      - name: Python 3.12 (22.04 ships 3.10, which has no tomllib)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
-      - name: Build the patched programs
+      - name: Declare the build identity we want baked in
+        # prebuilt_game.py 把 head() 写死进两处：子进程环境的 SUNRISE_GAME_BUILD_ID（编进
+        # 二进制，mod 加载时比对）和 sunrise-prebuilt.json 的 commit（元数据）。它们必须
+        # 说的是同一个值，否则以后从这套 prebuilt 编出来的 mod 会带上补丁后的 sha 而被本体拒载。
+        run: |
+          set -euo pipefail
+          cd upstream
+          python3 - "$BUILD_ID" <<'PY'
+          import pathlib, sys
+
+          want = sys.argv[1]
+          p = pathlib.Path("tools/prebuilt_game.py")
+          s = p.read_text(encoding="utf-8")
+
+          pairs = [
+              ('"SUNRISE_GAME_BUILD_ID": head(),',
+               '"SUNRISE_GAME_BUILD_ID": os.environ.get("SUNRISE_GAME_BUILD_ID") or head(),'),
+              ('"commit": head(),',
+               '"commit": os.environ.get("SUNRISE_GAME_BUILD_ID") or head(),'),
+          ]
+          for old, new in pairs:
+              if s.count(old) != 1:
+                  raise SystemExit(f"prebuilt_game.py has {s.count(old)}x {old!r}, expected exactly 1")
+              s = s.replace(old, new, 1)
+          p.write_text(s, encoding="utf-8")
+          print("build identity wired to SUNRISE_GAME_BUILD_ID =", want)
+          PY
+          grep -n "SUNRISE_GAME_BUILD_ID" tools/prebuilt_game.py
+
+      - name: Build the prebuilt game
+        env:
+          # 身份声明固定成官方 mod 认得的那一版；见文件头的说明。
+          SUNRISE_GAME_BUILD_ID: ${{ inputs.ref || 'ba1f24e4ad41246b558230aa665539dc768b1287' }}
         run: |
           set -euo pipefail
           . "$HOME/.cargo/env"
-          cd src
+          cd upstream
           start=$(date +%s)
-          cargo build --release --locked \
-            -p sunrise-official --bin sunrise-official \
-            -p sunrise-client-lib --bin sunrise-ctl \
-            -p sunrise-prepare --bin sunrise-prepare \
-            -p sunrise-server --bin sunrise-server \
-            -p sunrise-port-pack --bin sunrise-port-pack
+          python3 tools/prebuilt_game.py build ../prebuilt
           echo "build took $(( $(date +%s) - start ))s"
 
-      - name: Collect, rename and strip
+      - name: Collect the client runtime slice
+        # 按 sunrise-prebuilt.json 自己的 slices.runtime 取件 —— 那是启动器安装进版本目录
+        # 的那一份，不靠文件名猜。平铺到 dist/ 根，解开就是官方同名文件，直接覆盖。
         run: |
           set -euo pipefail
-          cd src
-          mkdir -p ../dist
-          install -m 755 target/release/sunrise-official    ../dist/sunrise-client
-          install -m 755 target/release/sunrise-ctl         ../dist/sunrise-ctl
-          install -m 755 target/release/sunrise-prepare     ../dist/sunrise-prepare
-          install -m 755 target/release/sunrise-server      ../dist/sunrise-server
-          install -m 755 target/release/sunrise-port-pack   ../dist/sunrise-port-pack
-          cd ../dist
-          strip --strip-unneeded sunrise-client sunrise-ctl sunrise-prepare sunrise-server sunrise-port-pack
-          ls -l
+          OUT="$GITHUB_WORKSPACE/prebuilt"
+          mkdir -p dist
+          python3 - "$OUT" "$GITHUB_WORKSPACE/dist" <<'PY'
+          import json, os, pathlib, shutil, sys
+
+          out, dist = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+          ident = json.loads((out / "sunrise-prebuilt.json").read_text())
+          for item in ident["slices"]["runtime"]:
+              name = os.path.basename(item)
+              # 版本目录里没有 sunrise-prebuilt.json（启动器把它消化进自己的记录了），
+              # 放进去只是多一个来路不明的文件。
+              if name == "sunrise-prebuilt.json":
+                  continue
+              src = out / item
+              if not src.is_file():
+                  raise SystemExit(f"runtime slice entry missing: {item}")
+              shutil.copy2(src, dist / name)
+              print(f"{src.stat().st_size:>12}  {name}")
+          PY
+          # 少了这几个，客户端要么起不来要么 mod 全拒载 —— 宁可这里断，也别发个坏包。
+          for f in sunrise-client libsunrise_mod_host.so libsunrise_official.so \
+                   libsunrise_core.so libsunrise_mod_runtime.so libmod_api.so libmod_vocab.so; do
+            test -f "dist/$f" || { echo "::error::dist/$f missing"; ls -l dist; exit 1; }
+          done
+          ls dist/libstd-*.so > /dev/null || { echo "::error::no libstd-*.so"; exit 1; }
+          echo "total: $(du -sh dist | cut -f1)"
+
+      - name: Identity is the one the official mods name
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          d = json.load(open(os.environ["GITHUB_WORKSPACE"] + "/prebuilt/sunrise-prebuilt.json"))
+          want = os.environ["BUILD_ID"]
+          got = d.get("commit")
+          print("commit:", got)
+          print("side:", d.get("side"))
+          if got != want:
+              raise SystemExit(f"::error::identity commit {got} != {want} -- the mods would refuse this build")
+          PY
+          echo "rust: $(rustc --version)"
           {
-            echo "### patched binaries"
+            echo "### patched prebuilt runtime"
             echo ""
-            echo "- upstream: \`${UPSTREAM_REPO}@${ref}\`"
+            echo "- upstream: \`${UPSTREAM_REPO}@${BUILD_ID}\`"
             echo "- rust: $(rustc --version)"
-            echo "- sunrise-client: $(stat -c %s sunrise-client) bytes"
-            echo "- glibc symbol max: $(objdump -T sunrise-client | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+            echo ""
+            echo '```'
+            ( cd dist && ls -l && sha256sum * )
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Built-in mods the program loads from its own folder
-        # sunrise-official 把 controllers / video-plus 编在程序里（`builtin = true`），启动时
-        # 会在程序旁边的 `sunrise-native-mods/<id>/` 找它们的包；找不到就退出：
-        #   Sunrise: Compiled native mods cannot be loaded: sunrise_controllers 0.1.0: ... os error 2
-        # 上游 `xtask package` 干这件事，但它同时要求 `exporters/manifest.json`（要用
-        # sunrise-prepare compile-exporters 编 Java 类）和 `git archive HEAD`，为了两个
-        # toml 把 Java 链搬进这条 workflow 不值得。这里照 copy_builtins 的白名单自己搬：
-        # 只取 sunrise-mod.toml / pack.png / assets / data，源码不进包 —— 这两个 mod 没有
-        # `[native]` 段，不编译任何东西。
+      - name: The shell starts and finds its libraries
+        # 官方壳要能在同目录 dlopen 到那几个 .so，并且认 --resources。只证明装配没错，
+        # 不碰窗口（runner 上没有 GPU，也开不起 Vulkan）。
         run: |
           set -euo pipefail
-          for dir in src/extras/mods/*/ src/extras/libraries/*/; do
-            [ -f "$dir/sunrise-mod.toml" ] || continue
-            grep -Eq '^[[:space:]]*builtin[[:space:]]*=[[:space:]]*true' "$dir/sunrise-mod.toml" || continue
-            id=$(sed -n 's/^[[:space:]]*id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/sunrise-mod.toml" | head -1)
-            [ -n "$id" ] || { echo "::error::$dir has builtin = true but no id"; exit 1; }
-            out="dist/sunrise-native-mods/$id"
-            mkdir -p "$out"
-            for item in sunrise-mod.toml pack.png assets data; do
-              if [ -e "$dir/$item" ]; then cp -R "$dir/$item" "$out/"; fi
-            done
-            echo "built-in mod: $id  <- $dir"
-          done
-          # 少了这个目录，客户端连窗口都不开 —— 宁可在这里断，也别让用户下到一个起不来的包。
-          test -f dist/sunrise-native-mods/sunrise_controllers/sunrise-mod.toml
-          test -f dist/sunrise-native-mods/sunrise_video_plus/sunrise-mod.toml
-          find dist/sunrise-native-mods -maxdepth 1 -mindepth 1 -type d | sort
-
-      - name: The program starts
-        # 上游 game-build.yml 同款判据。前面那堆 native mod 只在真要开窗口时才查，--help
-        # 不碰它们，所以这一条只证明二进制自身没编坏。
-        run: |
-          set -euo pipefail
-          ./dist/sunrise-client --help | grep -q -- '--resources'
-          ./dist/sunrise-ctl --help > /dev/null
-          ./dist/sunrise-prepare --help | grep -q -- '--minecraft-dir'
+          set +e
+          out=$(cd dist && LD_LIBRARY_PATH=. ./sunrise-client --help 2>&1)
+          rc=$?
+          set -e
+          printf '%s\n' "$out" | head -30
+          test "$rc" = "0" || { echo "::error::sunrise-client --help exited $rc"; exit 1; }
+          printf '%s\n' "$out" | grep -q -- '--resources' || { echo "::error::--resources not in the shell's options"; exit 1; }
+          echo "ldd:"; ( cd dist && LD_LIBRARY_PATH=. ldd ./sunrise-client | sed 's/^/  /' )
 
       - name: Package
         run: |
           set -euo pipefail
-          # 每个 step 都从仓库根开始，上一步的 `cd src` 不会留到这里 —— 所以用 $PATCH
+          # 每个 step 都从仓库根开始，上一步的 `cd dist` 不会留到这里 —— 所以用 $PATCH
           # （相对仓库根），不要再写 ../sunrise/…。
           stamp=$(TZ=CST-8 date +%Y%m%d-%H%M)
-          short=$(git rev-parse --short HEAD)
-          name="sunrise-patched-${short}-${stamp}.tar.gz"
+          name="sunrise-patched-${BUILD_ID:0:7}-${stamp}.tar.gz"
           cp "$PATCH" dist/OFFLINE-PATCH.diff
-          # -C dist . 不套壳目录：解开就是那几个程序和 sunrise-native-mods/，外加这份 patch。
+          # -C dist . 不套壳目录：解开就是官方那几个同名文件，外加这份 patch。
           tar -czf "$name" -C dist --sort=name .
           echo "ASSET=$name" >> "$GITHUB_ENV"
           ls -l "$name"
@@ -203,7 +261,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: patched-binaries-${{ github.run_number }}
+          name: patched-runtime-${{ github.run_number }}
           # 不能用 ${{ env.ASSET }}：GITHUB_ENV 写进去的值不参与 ${{ }} 求值。
           path: sunrise-patched-*.tar.gz
           if-no-files-found: error
@@ -217,13 +275,16 @@ jobs:
           set -euo pipefail
           tag=sunrise-patched
           notes=$(printf '%s\n' \
-            '自己编的 Sunrise 本体，打了 `offline-account.patch`。' \
+            '自己编的 Sunrise 客户端运行时，打了 `offline-account.patch`。' \
             '' \
-            '解开覆盖到离线包的 `data/versions/<tag>/` 下，文件名与官方那一套一致。')
+            "对应上游 \`${BUILD_ID}\`（官方 native mod 就是按它编的）。" \
+            '' \
+            '解开后把里面的文件覆盖到离线包的 `data/versions/<tag>/` 下，文件名与官方那一套一致；' \
+            '同目录的 `sunrise-server` / `sunrise-ctl` / `sunrise-prepare` 与 native mod 不动。')
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release edit "$tag" --notes "$notes"
           else
-            gh release create "$tag" --title 'Sunrise patched binaries (unpack and drop in)' --notes "$notes"
+            gh release create "$tag" --title 'Sunrise patched client runtime (unpack and drop in)' --notes "$notes"
           fi
           gh release upload "$tag" "$ASSET" --clobber
           # 每 Release 恒一个包：发新的就把旧的删掉。
