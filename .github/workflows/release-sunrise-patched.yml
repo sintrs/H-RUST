@@ -22,8 +22,9 @@
 # 由这个 commit + rust 1.99.1 编出来。换 build 就得连 mod 一起重编。
 #
 # 补丁会改源码，commit sha 必然变，GAME_BUILD_ID 跟着变，mod 就全拒载 —— 所以这里把
-# prebuilt_game.py 里写死 head() 的两处（烘焙进二进制的 SUNRISE_GAME_BUILD_ID、以及
-# sunrise-prebuilt.json 的 commit）都改成「环境变量优先」，再显式传上游那版 commit。
+# prebuilt_game.py 里写死 head() 的那一处（子进程环境里的 SUNRISE_GAME_BUILD_ID，字面量
+# 会盖掉外面的同名变量）改成「环境变量优先」，再显式传上游那一版。这个值经 `env!` 编进
+# libsunrise_mod_host.so，正是 mod 加载时比对的 GAME_BUILD_ID（官方那份里出现 3 次）。
 # 身份声明保持真实：产物与上游该 commit 只差补丁那四处。
 #
 # 包内平铺（不套壳目录），解开覆盖到 <离线包>/data/versions/<tag>/ 即可。只放客户端运行时；
@@ -134,9 +135,17 @@ jobs:
           python-version: '3.12'
 
       - name: Declare the build identity we want baked in
-        # prebuilt_game.py 把 head() 写死进两处：子进程环境的 SUNRISE_GAME_BUILD_ID（编进
-        # 二进制，mod 加载时比对）和 sunrise-prebuilt.json 的 commit（元数据）。它们必须
-        # 说的是同一个值，否则以后从这套 prebuilt 编出来的 mod 会带上补丁后的 sha 而被本体拒载。
+        # 只改一处：prebuilt_game.py 把 SUNRISE_GAME_BUILD_ID 写死成 head() 塞进子进程环境，
+        # 而它就是 rustc 编 native_libraries.rs 时 `env!` 读到的那个值，也是 mod 加载时拿来
+        # 比对的 GAME_BUILD_ID。补丁改了源码，head() 是补丁后的 sha，mod 会全拒载 —— 所以
+        # 换成「环境变量优先」，显式传上游那一版。
+        #
+        # 不能顺手把 sunrise-prebuilt.json 的 "commit": head() 一起改：build 末尾的校验
+        # （prebuilt_game.py:1304-1311）要求 functions.json / internals.json 头里的
+        # build.commit 与 identity.commit 相等，而那个头是 stage 用 head()（补丁后的 sha）
+        # 写的。改了 json 就会在编了 25 分钟之后
+        #   prebuilt functions.json is missing or has no build-data header for commit …
+        # 退出。json 里那个 commit 不影响本包 —— 它不进版本目录，运行期没人读。
         run: |
           set -euo pipefail
           cd upstream
@@ -147,19 +156,19 @@ jobs:
           p = pathlib.Path("tools/prebuilt_game.py")
           s = p.read_text(encoding="utf-8")
 
-          pairs = [
-              ('"SUNRISE_GAME_BUILD_ID": head(),',
-               '"SUNRISE_GAME_BUILD_ID": os.environ.get("SUNRISE_GAME_BUILD_ID") or head(),'),
-              ('"commit": head(),',
-               '"commit": os.environ.get("SUNRISE_GAME_BUILD_ID") or head(),'),
-          ]
-          for old, new in pairs:
-              if s.count(old) != 1:
-                  raise SystemExit(f"prebuilt_game.py has {s.count(old)}x {old!r}, expected exactly 1")
-              s = s.replace(old, new, 1)
-          p.write_text(s, encoding="utf-8")
+          old = '"SUNRISE_GAME_BUILD_ID": head(),'
+          new = '"SUNRISE_GAME_BUILD_ID": os.environ.get("SUNRISE_GAME_BUILD_ID") or head(),'
+          if s.count(old) != 1:
+              raise SystemExit(f"prebuilt_game.py has {s.count(old)}x {old!r}, expected exactly 1")
+          p.write_text(s.replace(old, new, 1), encoding="utf-8")
           print("build identity wired to SUNRISE_GAME_BUILD_ID =", want)
           PY
+          # 反过来的断言：identity 那一行必须还是 head()。谁要是再把 json 的 commit 也改掉，
+          # 25 分钟的编译会在最后一个校验上白费。
+          test "$(grep -c '"commit": head(),' tools/prebuilt_game.py)" = "1" || {
+            echo "::error::prebuilt_game.py's identity commit is no longer head() -- the build-data header check will refuse it"
+            exit 1
+          }
           grep -n "SUNRISE_GAME_BUILD_ID" tools/prebuilt_game.py
 
       - name: Build the prebuilt game
@@ -206,18 +215,28 @@ jobs:
           ls dist/libstd-*.so > /dev/null || { echo "::error::no libstd-*.so"; exit 1; }
           echo "total: $(du -sh dist | cut -f1)"
 
-      - name: Identity is the one the official mods name
+      - name: The build says the identity the official mods name
+        # mod 加载时的判据是 `identity.build != GAME_BUILD_ID`，GAME_BUILD_ID 是编译期
+        # `env!` 进 libsunrise_mod_host.so 的字符串常量。所以直接在那个 .so 里找这 40 位
+        # 十六进制 —— 这是唯一真正决定「官方那三个 mod 认不认这个本体」的东西。
+        # 官方 mod 的 identity 长这样（从本机 libmod_frontier.so 里读出来的）：
+        #   ba1f24e4ad41… frontier 1.0.4 1.99.1 <src hash> none unwind
         run: |
           set -euo pipefail
+          echo "build id wanted: $BUILD_ID"
+          count=$(grep -c -a -o "$BUILD_ID" dist/libsunrise_mod_host.so || true)
+          echo "occurrences of the build id in libsunrise_mod_host.so: $count"
+          test "${count:-0}" -ge 1 || {
+            echo "::error::the built host does not carry $BUILD_ID -- the mods would refuse it"
+            exit 1
+          }
           python3 - <<'PY'
           import json, os
           d = json.load(open(os.environ["GITHUB_WORKSPACE"] + "/prebuilt/sunrise-prebuilt.json"))
-          want = os.environ["BUILD_ID"]
-          got = d.get("commit")
-          print("commit:", got)
-          print("side:", d.get("side"))
-          if got != want:
-              raise SystemExit(f"::error::identity commit {got} != {want} -- the mods would refuse this build")
+          # 元数据里的 commit 是补丁后的 sha（stage 写的 functions.json 头必须与它一致），
+          # 不进包、运行期没人读；只打印出来留档。
+          print("json commit (patched tree, informational):", d.get("commit"))
+          print("side:", d.get("side"), "format:", d.get("package_format"))
           PY
           echo "rust: $(rustc --version)"
           {
@@ -225,6 +244,7 @@ jobs:
             echo ""
             echo "- upstream: \`${UPSTREAM_REPO}@${BUILD_ID}\`"
             echo "- rust: $(rustc --version)"
+            echo "- build id in the host: $count match(es)"
             echo ""
             echo '```'
             ( cd dist && ls -l && sha256sum * )
