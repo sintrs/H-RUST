@@ -230,17 +230,36 @@ jobs:
         if: ${{ !inputs.dry_run }}
         # 只留 libsunrise_official.so —— 这是补丁唯一落地的地方。其余 8 个文件留给
         # native-build 自己出的那份，不去动它（本机实测两者可以混用）。
+        #
+        # 产物不在 prebuilt/ 根下（第一次跑就是栽在 cp prebuilt/libsunrise_official.so
+        # 报 No such file）。权威位置是 sunrise-prebuilt.json 的 slices.runtime ——
+        # 那就是启动器安装进版本目录的那一份，和 release-sunrise-patched.yml 取件同一个源。
+        # 万一那个结构变了，再按名字在整个 prebuilt/ 里找唯一一个。
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/patched"
-          cp prebuilt/libsunrise_official.so "$GITHUB_WORKSPACE/patched/"
+          python3 - <<'PY'
+          import json, os, pathlib, shutil
+
+          out = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "prebuilt"
+          dst = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "patched"
+          ident = json.loads((out / "sunrise-prebuilt.json").read_text())
+          picks = [i for i in ident["slices"]["runtime"]
+                   if os.path.basename(i) == "libsunrise_official.so"]
+          if len(picks) != 1:
+              picks = [str(p.relative_to(out)) for p in out.rglob("libsunrise_official.so")]
+          if len(picks) != 1:
+              raise SystemExit(f"expected exactly one libsunrise_official.so, found {picks}")
+          src = out / picks[0]
+          if not src.is_file():
+              raise SystemExit(f"slice entry points at a missing file: {picks[0]}")
+          shutil.copy2(src, dst / "libsunrise_official.so")
+          print(f"{src.stat().st_size:>12}  {picks[0]}")
+          PY
           echo "PATCHED_DIR=$GITHUB_WORKSPACE/patched" >> "$GITHUB_ENV"
           PATCHED_SHA=$(sha256sum "$GITHUB_WORKSPACE/patched/libsunrise_official.so" | cut -d' ' -f1)
           echo "PATCHED_SHA=$PATCHED_SHA" >> "$GITHUB_ENV"
           echo "patched libsunrise_official.so: $(stat -c %s "$GITHUB_WORKSPACE/patched/libsunrise_official.so") B  sha256=$PATCHED_SHA"
-          # 补丁没进去的话这个文件会和官方那份一样大（654080）。差 24 B 是「四处拒绝
-          # 被删成 Ok(())」的净效果，太小了不能当唯一判据，所以下面还要在 host 里核 build id。
-          grep -c -a "offline" "$GITHUB_WORKSPACE/patched/libsunrise_official.so" >/dev/null || true
 
       - name: The build carries the identity the official mods name
         if: ${{ !inputs.dry_run }}
@@ -250,7 +269,14 @@ jobs:
         run: |
           set -euo pipefail
           echo "build id wanted: $BUILD_ID"
-          count=$(grep -c -a -o "$BUILD_ID" prebuilt/libsunrise_mod_host.so || true)
+          host=$(find "$GITHUB_WORKSPACE/prebuilt" -name libsunrise_mod_host.so | head -1)
+          if [[ -z "$host" ]]; then
+            echo "::error::prebuilt 里找不到 libsunrise_mod_host.so"
+            find "$GITHUB_WORKSPACE/prebuilt" -maxdepth 2 -name '*.so' -printf '%10s %P\n' | head -30
+            exit 1
+          fi
+          echo "host: ${host#$GITHUB_WORKSPACE/}"
+          count=$(grep -c -a -o "$BUILD_ID" "$host" || true)
           echo "occurrences of the build id in libsunrise_mod_host.so: $count"
           test "${count:-0}" -ge 1 || {
             echo "::error::the built host does not carry $BUILD_ID -- the mods would refuse it"
