@@ -1,0 +1,118 @@
+# 探针：公开源码到底能不能编出本体（sunrise-official，玩家拿到时叫 sunrise-client）。
+#
+# 只回答一个问题，刻意不做别的事：不打包、不发版、不 apply 补丁、不下载 Minecraft。
+# 仓库里那句「编不出本体」如果还成立，这里就会红，且错误信息会点名缺什么；
+# 如果绿了，`offline-account.patch` 才有「编进产物」的可能 —— 那是一条全新的链，
+# 到时候再单独写，不在这个探针里做。
+#
+# 依据是上游自己的 .github/workflows/game-build.yml：它就在 GitHub 托管 runner 上编
+# 同一个 target，只要 libasound2-dev + libudev-dev，工具链取 tools/ci/rust-version
+# （当前 1.99.1，不是 stable —— 用 stable 会和上游的 lint/行为有偏差）。
+#
+# 为什么 ubuntu-22.04：官方 Linux 产物链的是 GLIBC 2.35，22.04 正好是 2.35。
+# 24.04 是 2.39，编出来的东西在老发行版上起不来（native 包那条链踩过这个坑）。
+name: Probe building the game from source
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '上游分支、tag 或 commit'
+        type: string
+        default: 'main'
+      upload:
+        description: '把编出来的二进制传成 artifact（约 100 MB，方便下载本地试跑）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: h-rust-probe-game-build
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: sunrise-org/sunrise
+
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    # 全量 release 构建，冷缓存下 40–80 分钟是正常的，别让默认 6 小时空转。
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch upstream
+        env:
+          REF: ${{ inputs.ref || 'main' }}
+        run: |
+          set -euo pipefail
+          echo "ref=$REF" >> "$GITHUB_ENV"
+          curl -fsSL --retry 3 -o upstream.tar.gz \
+            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${REF}"
+          mkdir -p src
+          tar -xzf upstream.tar.gz -C src --strip-components=1 --no-same-owner --touch
+          # 本体是不是真在这个快照里：缺 crate 目录的话下一句就报，别等编译十分钟才发现。
+          test -f src/crates/sunrise-official/src/main.rs
+          test -d src/extras/mods
+          echo "extras/mods 下的包：$(ls src/extras/mods | wc -l) 个"
+          echo "workspace 成员（crates/）：$(grep -c '"crates/' src/Cargo.toml || true) 个"
+
+      - name: Rust toolchain (upstream's pin, not stable)
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < src/tools/ci/rust-version)
+          echo "upstream pins rust $version"
+          curl -fsSL --retry 3 https://sh.rustup.rs -o rustup.sh
+          sh rustup.sh -y --profile minimal --default-toolchain none
+          . "$HOME/.cargo/env"
+          rustup toolchain install "$version" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+
+      - name: ALSA and udev headers
+        # 与上游一致：客户端链 ALSA 和 udev，多装的一律是猜。
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+
+      - name: Build the official game
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd src
+          start=$(date +%s)
+          cargo build --release --locked -p sunrise-official --bin sunrise-official
+          echo "build took $(( $(date +%s) - start ))s"
+
+      - name: What came out
+        run: |
+          set -euo pipefail
+          cd src
+          bin=target/release/sunrise-official
+          test -f "$bin" || { echo "::error::$bin is missing"; exit 1; }
+          ls -l "$bin"
+          file "$bin"
+          echo "--- 链接的共享库"
+          ldd "$bin" || true
+          echo "--- 最高的 GLIBC 符号版本（官方 Linux 产物是 2.35）"
+          objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -3
+          echo "--- 自报版本"
+          timeout 30 "./$bin" --version || echo "(没有 --version，忽略)"
+          {
+            echo "### probe: build the game from source"
+            echo ""
+            echo "- upstream: \`${UPSTREAM_REPO}@${ref}\`"
+            echo "- rust: $(rustc --version)"
+            echo "- binary: $(stat -c %s "$bin") bytes"
+            echo "- glibc symbol max: $(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the binary
+        if: inputs.upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunrise-official-run-${{ github.run_number }}
+          path: src/target/release/sunrise-official
+          if-no-files-found: error
+          retention-days: 7
