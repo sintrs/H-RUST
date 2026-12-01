@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Upstream branch, tag or commit to patch"
+        description: "Upstream branch, tag or commit to patch (pinned by default)"
         required: false
-        default: "main"
+        default: "fba938df5801a4826731fb654080d0c632963496"
   push:
     paths:
       - "sunrise/offline-account.patch"
@@ -41,7 +41,10 @@ jobs:
 
       - name: Fetch upstream
         env:
-          REF: ${{ inputs.ref || 'main' }}
+          # Pinned, not `main`: upstream moved these four files across three crates
+          # twice in a week, so following a branch means rebasing the patch every
+          # few days. Bumping the pin is a deliberate, reviewable act -- pass `ref`.
+          REF: ${{ inputs.ref || 'fba938df5801a4826731fb654080d0c632963496' }}
         run: |
           set -euo pipefail
           echo "ref=$REF" >> "$GITHUB_ENV"
@@ -55,12 +58,26 @@ jobs:
       - name: Apply the patch
         run: |
           set -euo pipefail
-          cd src
-          if ! git apply --check ../sunrise/offline-account.patch; then
+          # `patch`, not `git apply`: src/ sits inside the checked-out repo, and from a
+          # subdirectory git resolves the patch's paths against the repo root. The paths
+          # are not there, so it prints "Skipping patch" and returns 0 -- a silent no-op
+          # that made this whole gate green against unpatched source. `patch -p1 -d src`
+          # has no repo context to get wrong.
+          if ! patch -p1 -d src --dry-run --forward --no-backup-if-mismatch \
+                 < sunrise/offline-account.patch; then
             echo "::error::the patch no longer applies to upstream -- rebase sunrise/offline-account.patch"
             exit 1
           fi
-          git apply ../sunrise/offline-account.patch
+          patch -p1 -d src --forward --no-backup-if-mismatch < sunrise/offline-account.patch
+          # And prove it landed: four OFFLINE-PATCH markers, one per hunk. A no-op that
+          # still "succeeds" would leave zero and fail here.
+          marks=$(grep -rc "OFFLINE-PATCH" \
+            src/crates/sunrise-gameplay-common/src/game/interface/developer_launch.rs \
+            src/crates/sunrise-client-gameplay/src/game/interface/developer_launch_client.rs \
+            src/crates/sunrise-gameplay/src/game/interface/developer_launch_server.rs \
+            src/crates/sunrise-gameplay/src/game/world/integrated.rs | awk -F: '{s+=$2} END {print s}')
+          echo "OFFLINE-PATCH markers: $marks"
+          test "$marks" = "4" || { echo "::error::expected 4 OFFLINE-PATCH markers, got $marks"; exit 1; }
           echo "patch applied cleanly"
 
       - name: Rust toolchain
@@ -88,8 +105,15 @@ jobs:
           cd src
           # --all-targets so the patch is checked against the test code too, which
           # is where developer_launch.rs and launch_options.rs have their callers.
-          # `set -o pipefail` keeps cargo's own exit code through `tee`.
-          cargo +stable check -p sunrise-client --all-targets 2>&1 | tee /tmp/check.log | tail -100
+          # The four crates are the ones the patch edits (three of them now live in
+          # their own crates) plus sunrise-client, which owns the LAN networking the
+          # other three call into. `set -o pipefail` keeps cargo's exit code through `tee`.
+          cargo +stable check \
+            -p sunrise-client \
+            -p sunrise-gameplay-common \
+            -p sunrise-client-gameplay \
+            -p sunrise-gameplay \
+            --all-targets 2>&1 | tee /tmp/check.log | tail -100
           ! grep -q '^error' /tmp/check.log
 
       - name: Lint the patched crate as upstream does
@@ -108,13 +132,18 @@ jobs:
           # this gate while the patch was innocent. Upstream's 11-28 entities
           # refactor left an `if .. { true } else { false }` in pick_entity.rs,
           # which -D warnings turns into needless_bool. Their code, their fix.
-          cargo +stable clippy -p sunrise-client --all-targets --no-deps -- -D warnings 2>&1 | tee /tmp/clippy.log | tail -100
+          cargo +stable clippy \
+            -p sunrise-client \
+            -p sunrise-gameplay-common \
+            -p sunrise-client-gameplay \
+            -p sunrise-gameplay \
+            --all-targets --no-deps -- -D warnings 2>&1 | tee /tmp/clippy.log | tail -100
           ! grep -q '^error' /tmp/clippy.log
 
       - name: Report
         if: always()
         env:
-          REF: ${{ inputs.ref || 'main' }}
+          REF: ${{ inputs.ref || 'fba938df5801a4826731fb654080d0c632963496' }}
         run: |
           {
             echo "### sunrise offline patch check"

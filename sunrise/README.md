@@ -140,32 +140,41 @@ resources: if sibling.join("sunrise-resources.json").exists() {
 早期那版把资源硬链接镜像到 `./resources/` 是误判——闸门不在资源上，白搭一份 694 MB 的目录树。
 
 ## 那 `offline-account.patch` 呢
+
 留着，但**不是必需品**。它是「如果哪天必须走启动器 Play 按钮、又改不了启动器」时的备用
 路线：**只拆四处拦截，不造会话**——会话为空正是离线模式的来源。
 
-- 90 行，2 个文件，全部在 `crates/sunrise-client/`，**不动 `launcher/`**：
-  `game/interface/developer_launch.rs` 三处（启动校验、开局域网、连远程），
-  `game/world/integrated.rs` 一处（`publish()`）。
+- 98 行，4 个文件、4 处改动，**不动 `launcher/`**：
+  `sunrise-gameplay-common/…/developer_launch.rs`（启动校验）、
+  `sunrise-client-gameplay/…/developer_launch_client.rs`（连远程）、
+  `sunrise-gameplay/…/developer_launch_server.rs`（开局域网）、
+  `sunrise-gameplay/…/world/integrated.rs`（`publish()`）。
 - 每处带 `OFFLINE-PATCH:` 注释（共 4 处），方便对着上游 rebase。
 - `join_server` 那处不能省：局域网客人也走这条路径（`local` 为空），只拆主机侧的话
   客人进不来。
-- 编译已验证：workflow `check-sunrise-offline-patch.yml` 全绿（run `46584671556`）——
-  `git apply` 干净、`cargo check -p sunrise-client --all-targets` 过、`clippy -D warnings` 过。
-  lint 那步带 `--no-deps`：`-p` 管不住路径依赖，上游 11-28 的 entities 重构在
-  `sunrise-client-gameplay` 里留了个 `needless_bool`，不关我们的事。
-- **功能未实测**：判据是主机开 LAN 后日志里没有 `User Authenticator #N` 线程。
+- **钉在上游 `fba938d`（2026-11-30），不是 `main`**：这几个文件一周内被挪过两次
+  （原先都在 `sunrise-client/src/game/` 下），跟着分支跑等于每几天重写一次补丁。
+  两条 workflow 的 `ref` 输入默认都是这个 commit，升级时手动传 `ref`。
 
-为什么没在用：**公开源码编不出本体。** `Cargo.toml` 声明 78 个 workspace members，
-其中 44 个目录不存在——包括真正的游戏二进制 `sunrise-official`、`sunrise-protocol`、
-`sunrise-server`、`sunrise-port-pack`。`cargo check -p sunrise-client` 能过只是因为
-依赖树没碰到那些。要真打补丁就得重编 `sunrise-client`，而它链接 `sunrise-protocol`，
-拿不到。
+第一版为什么是错的：它给 `--developer-single-player` 进程装了个占位 `AuthSession`，
+又把 `OnlineMode::lan()` 改成无条件返回密钥对，两者合起来把离线主机的 LAN 世界变成
+online mode，客人全被送去 Mojang、离线名永远验不过。
+
+为什么没在用：以前这里写的是「公开源码编不出本体」——**这条不成立**。探针
+（`probe-game-build.yml`，run `46588242415`）在托管 runner 上 14 分 17 秒编出了
+`sunrise-official`，169 MB、最高 GLIBC 2.35，和官方 Linux 产物一致。现在不用它的原因
+只剩一个：这条补丁还没接进任何发版链。
 
 ## 验证到哪一步了
 
-- ✅ 补丁能干净打到上游 `main`（`git apply --check`）
-- ✅ `cargo check -p sunrise-client --all-targets` 通过
-- ✅ `cargo clippy -p sunrise-client --all-targets -- -D warnings` 通过
+- ⚠️ 补丁检查工作流曾经**空跑**：它用 `cd src && git apply`，而 `src/` 在仓库内，
+  `git apply` 从子目录把补丁路径按仓库根解析，打印「跳过补丁」后照样返回 0——那两轮全绿
+  检查的是**未打补丁**的源码。已改成 `patch -p1 -d src`，并加断言（必须正好 4 个
+  `OFFLINE-PATCH` 标记，空跑会得 0 而失败）
+- ✅ 本地交叉验证：新补丁对 `fba938d` 的四个文件 `patch -p1 --dry-run` 与
+  `git apply --check` 都干净，贴完与逐字改写的结果 `diff -r` 完全一致
+- ⏳ `cargo check` / `clippy -D warnings`（四个 crate）等 CI 重跑；**功能仍未实测**，
+  判据是主机开 LAN 后日志里没有 `User Authenticator #N` 线程
 - ✅ `PLAY-OFFLINE.sh` 能起本体（`--launch-api` 返回正常，`--quickPlayMultiplayer`
   在 options 里）
 - ✅ `PLAY-OFFLINE.sh` 的资源发现：未准备 → 退出码 1 + 明确提示；已准备 → 正确注入
@@ -332,7 +341,7 @@ Sunrise 的 bug。冒烟脚本把这类失败识别成 `skipped`，不判失败�
 | `check-launch-option.py` | 断某个选项还在 Launch API 里 |
 | `probe-cli.sh` | 打印启动器/本体的命令行形状（排查用） |
 | `offline-wrapper.sh` | 滤掉 `--developer-single-player`（走启动器时的保险） |
-| `offline-account.patch` | 备用：拆四处拦截（不造会话）。编译已验证，产物未使用 |
+| `offline-account.patch` | 备用：拆四处拦截（不造会话），对着上游 `fba938d` 写；产物未使用 |
 
 ## 用法
 

@@ -12,18 +12,22 @@
 #   sunrise-server
 #   sunrise-port-pack
 #
-# 先过一道闸：`cargo tree -p sunrise-official -i sunrise-client`。补丁改的是
-# crates/sunrise-client，本体是 crates/sunrise-official，两者靠 sunrise-game 的 feature
-# 连起来。要是这棵树里没有它，补丁永远进不了产物 —— 那就在编译前就失败，别浪费 15 分钟。
+# 先过一道闸：`cargo tree -p sunrise-official -i <crate>`。补丁改的是三个 gameplay crate
+# （sunrise-gameplay-common / sunrise-client-gameplay / sunrise-gameplay），本体是
+# crates/sunrise-official，两者靠 sunrise-game 的 feature 连起来。要是这棵树里没有它们，
+# 补丁永远进不了产物 —— 那就在编译前就失败，别浪费 15 分钟。
+#
+# 上游 ref 默认钉 fba938d（2026-11-30）。上游一周挪过两次这些文件，跟着分支跑等于每几天
+# 重写一次补丁；要升级时手动传 ref，失败也是自己的事。
 name: Build patched game binaries
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: '上游分支、tag 或 commit'
+        description: '上游分支、tag 或 commit（默认钉在 fba938d）'
         type: string
-        default: 'main'
+        default: 'fba938df5801a4826731fb654080d0c632963496'
       publish:
         description: '发到滚动 Release sunrise-patched（旧附件会被替换）'
         type: boolean
@@ -49,7 +53,7 @@ jobs:
 
       - name: Fetch upstream and apply the patch
         env:
-          REF: ${{ inputs.ref || 'main' }}
+          REF: ${{ inputs.ref || 'fba938df5801a4826731fb654080d0c632963496' }}
         run: |
           set -euo pipefail
           echo "ref=$REF" >> "$GITHUB_ENV"
@@ -57,16 +61,20 @@ jobs:
             "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${REF}"
           mkdir -p src
           tar -xzf upstream.tar.gz -C src --strip-components=1 --no-same-owner --touch
-          cd src
-          if ! git apply --check "../$PATCH"; then
+          # `patch`, not `git apply`: src/ is inside the checked-out repo, and git resolves
+          # the patch's paths against the repo root from there -- it prints "Skipping patch"
+          # and returns 0, which is how the patch check stayed green against unpatched source.
+          if ! patch -p1 -d src --dry-run --forward --no-backup-if-mismatch < "$PATCH"; then
             echo "::error::the patch no longer applies to upstream -- rebase $PATCH"
             exit 1
           fi
-          git apply "../$PATCH"
+          patch -p1 -d src --forward --no-backup-if-mismatch < "$PATCH"
           # 补丁贴上没有，用标记数说话：四处 OFFLINE-PATCH，一个不多一个不少。
-          marks=$(grep -c "OFFLINE-PATCH" \
-            crates/sunrise-client/src/game/interface/developer_launch.rs \
-            crates/sunrise-client/src/game/world/integrated.rs | awk -F: '{s+=$2} END {print s}')
+          marks=$(grep -rc "OFFLINE-PATCH" \
+            src/crates/sunrise-gameplay-common/src/game/interface/developer_launch.rs \
+            src/crates/sunrise-client-gameplay/src/game/interface/developer_launch_client.rs \
+            src/crates/sunrise-gameplay/src/game/interface/developer_launch_server.rs \
+            src/crates/sunrise-gameplay/src/game/world/integrated.rs | awk -F: '{s+=$2} END {print s}')
           echo "OFFLINE-PATCH markers: $marks"
           test "$marks" = "4" || { echo "::error::expected 4 OFFLINE-PATCH markers, got $marks"; exit 1; }
 
@@ -86,16 +94,21 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
 
-      - name: Does the game even contain the patched crate
+      - name: Does the game even contain the patched crates
         # 这是整条链的前提：没有这一条，编出来的二进制和官方的没有区别。
         run: |
           set -euo pipefail
           . "$HOME/.cargo/env"
           cd src
-          if ! cargo tree -p sunrise-official -i sunrise-client --edges normal; then
-            echo "::error::sunrise-official does not pull in sunrise-client -- the patch cannot reach the binary"
-            exit 1
-          fi
+          # 只查补丁真正改到的三个 crate。sunrise-client 不再是补丁的目标（它现在只被
+          # 这几个 crate 调用），把它也列进来只会在依赖形状变化时给出无关的假失败。
+          for crate in sunrise-gameplay-common sunrise-client-gameplay sunrise-gameplay; do
+            if ! cargo tree -p sunrise-official -i "$crate" --edges normal > /dev/null; then
+              echo "::error::sunrise-official does not pull in $crate -- the patch cannot reach the binary"
+              exit 1
+            fi
+            echo "$crate is in the tree"
+          done
 
       - name: Build the patched programs
         run: |
