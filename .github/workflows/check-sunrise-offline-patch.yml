@@ -10,7 +10,7 @@ on:
       ref:
         description: "Upstream branch, tag or commit to patch (pinned by default)"
         required: false
-        default: "fba938df5801a4826731fb654080d0c632963496"
+        default: "ba1f24e4ad41246b558230aa665539dc768b1287"
   push:
     paths:
       - "sunrise/offline-account.patch"
@@ -44,7 +44,9 @@ jobs:
           # Pinned, not `main`: upstream moved these four files across three crates
           # twice in a week, so following a branch means rebasing the patch every
           # few days. Bumping the pin is a deliberate, reviewable act -- pass `ref`.
-          REF: ${{ inputs.ref || 'fba938df5801a4826731fb654080d0c632963496' }}
+          # ba1f24e (2026-11-26) is the build the official native mods are compiled
+          # against; the game refuses a mod whose identity names another build.
+          REF: ${{ inputs.ref || 'ba1f24e4ad41246b558230aa665539dc768b1287' }}
         run: |
           set -euo pipefail
           echo "ref=$REF" >> "$GITHUB_ENV"
@@ -72,10 +74,8 @@ jobs:
           # And prove it landed: four OFFLINE-PATCH markers, one per hunk. A no-op that
           # still "succeeds" would leave zero and fail here.
           marks=$(grep -rc "OFFLINE-PATCH" \
-            src/crates/sunrise-gameplay-common/src/game/interface/developer_launch.rs \
-            src/crates/sunrise-client-gameplay/src/game/interface/developer_launch_client.rs \
-            src/crates/sunrise-gameplay/src/game/interface/developer_launch_server.rs \
-            src/crates/sunrise-gameplay/src/game/world/integrated.rs | awk -F: '{s+=$2} END {print s}')
+            src/crates/sunrise-client/src/game/interface/developer_launch.rs \
+            src/crates/sunrise-client/src/game/world/integrated.rs | awk -F: '{s+=$2} END {print s}')
           echo "OFFLINE-PATCH markers: $marks"
           test "$marks" = "4" || { echo "::error::expected 4 OFFLINE-PATCH markers, got $marks"; exit 1; }
           echo "patch applied cleanly"
@@ -86,10 +86,14 @@ jobs:
           curl -fsSL --retry 3 https://sh.rustup.rs -o rustup.sh
           sh rustup.sh -y --profile minimal --default-toolchain none
           . "$HOME/.cargo/env"
-          # Upstream's ci.yml uses stable, not a pinned version.
-          rustup toolchain install stable --profile minimal
-          rustc +stable --version
-          cargo +stable --version
+          # The pin, not stable: this is the toolchain the shipping build uses
+          # (the prebuilt probe and the release chain both read tools/ci/rust-version).
+          version=$(tr -d '[:space:]' < src/tools/ci/rust-version)
+          echo "upstream pins rust $version"
+          rustup toolchain install "$version" --profile minimal
+          rustc +"$version" --version
+          cargo +"$version" --version
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
 
       - name: Install the libraries upstream's CI installs
         # Copied from upstream ci.yml: the client links ALSA and udev. Anything
@@ -103,16 +107,13 @@ jobs:
           set -euo pipefail
           . "$HOME/.cargo/env"
           cd src
-          # --all-targets so the patch is checked against the test code too, which
-          # is where developer_launch.rs and launch_options.rs have their callers.
-          # The four crates are the ones the patch edits (three of them now live in
-          # their own crates) plus sunrise-client, which owns the LAN networking the
-          # other three call into. `set -o pipefail` keeps cargo's exit code through `tee`.
-          cargo +stable check \
+          # --all-targets so the patch is checked against the test code too. On this
+          # commit all four sites live in sunrise-client itself (the 11-30 split into
+          # sunrise-gameplay-common / sunrise-client-gameplay / sunrise-gameplay has
+          # not happened yet), so one crate covers every hunk.
+          # `set -o pipefail` keeps cargo's exit code through `tee`.
+          cargo +"$RUSTUP_TOOLCHAIN" check \
             -p sunrise-client \
-            -p sunrise-gameplay-common \
-            -p sunrise-client-gameplay \
-            -p sunrise-gameplay \
             --all-targets 2>&1 | tee /tmp/check.log | tail -100
           ! grep -q '^error' /tmp/check.log
 
@@ -126,22 +127,11 @@ jobs:
           # the crates this patch touches, because warnings anywhere else are
           # upstream's business. A warning introduced by the patch still fails.
           #
-          # `-p` alone still runs clippy-driver over path dependencies (registry
-          # crates are capped by --cap-lints, path dependencies are not), so
-          # --no-deps keeps dependencies on plain rustc. That is not enough once a
-          # crate is named explicitly: sunrise-client-gameplay is now one of ours.
-          #
-          # Which is why needless_bool is allowed: crates/sunrise-client-gameplay/
-          # src/game/entities/pick_entity.rs:19 is `if .. { true } else { false }`,
-          # left by upstream's 11-28 entities refactor and still there on main. It
-          # is not ours to fix and it is not in a file the patch edits -- the patch
-          # only adds comments, so allowing this one lint cannot hide anything it
-          # could introduce. Drop the allow once upstream cleans that file up.
-          cargo +stable clippy \
+          # --no-deps keeps dependencies on plain rustc. The needless_bool allow is
+          # carried over from the 11-30 tree (pick_entity.rs); it is harmless here and
+          # the patch only adds comments, so it cannot hide anything the patch adds.
+          cargo +"$RUSTUP_TOOLCHAIN" clippy \
             -p sunrise-client \
-            -p sunrise-gameplay-common \
-            -p sunrise-client-gameplay \
-            -p sunrise-gameplay \
             --all-targets --no-deps -- \
             -D warnings -A clippy::needless_bool 2>&1 | tee /tmp/clippy.log | tail -100
           ! grep -q '^error' /tmp/clippy.log
@@ -149,7 +139,7 @@ jobs:
       - name: Report
         if: always()
         env:
-          REF: ${{ inputs.ref || 'fba938df5801a4826731fb654080d0c632963496' }}
+          REF: ${{ inputs.ref || 'ba1f24e4ad41246b558230aa665539dc768b1287' }}
         run: |
           {
             echo "### sunrise offline patch check"

@@ -1,11 +1,14 @@
 # Offline patch: a session started with --developer-single-player may open its
-# world to the LAN and join servers.
+# world to the LAN, serve it, and join servers as a guest.
 #
-# Pinned to upstream fba938df5801a4826731fb654080d0c632963496 (2026-11-30).
-# Upstream moves these files every few days -- the four sites used to live in
-# sunrise-client/src/game/{interface/developer_launch,world/integrated}.rs and
-# were split across three crates -- so the patch names a commit instead of a
-# branch. Bumping it is a deliberate act: see the ref input of the workflows.
+# Pinned to upstream ba1f24e4ad41246b558230aa665539dc768b1287 (2026-11-26), the
+# build the official native mods are compiled against. Every native mod carries
+# its build in its identity and the game refuses one whose identity differs (see
+# native_libraries.rs: `identity.build != GAME_BUILD_ID`), so the binary that runs
+# them has to be built from this commit. Upstream moves these four sites every few
+# days -- on 2026-11-30 they were split across three crates -- so the patch names a
+# commit, not a branch. Bumping it is a deliberate act: see the ref input of the
+# workflows.
 #
 # It removes four refusals and nothing else. The session stays `None` (option B):
 # with no session `OnlineMode::lan()` returns `None`, so a hosted world stays in
@@ -16,13 +19,12 @@
 # which turned the LAN world into an online-mode one -- every guest was then sent
 # to the Mojang session service, where an offline name can never be verified.
 #
-diff --git a/crates/sunrise-gameplay-common/src/game/interface/developer_launch.rs b/crates/sunrise-gameplay-common/src/game/interface/developer_launch.rs
---- a/crates/sunrise-gameplay-common/src/game/interface/developer_launch.rs
-+++ b/crates/sunrise-gameplay-common/src/game/interface/developer_launch.rs
-@@ -3,16 +3,10 @@
+--- a/crates/sunrise-client/src/game/interface/developer_launch.rs
++++ b/crates/sunrise-client/src/game/interface/developer_launch.rs
+@@ -5,16 +5,9 @@
  
  impl Options {
-     pub(in crate::game) fn validate_developer_single_player(&self) -> Result<()> {
+     pub(super) fn validate_developer_single_player(&self) -> Result<()> {
 -        if self.developer_single_player
 -            && (self.server.is_some()
 -                || self.session_stdin
@@ -30,69 +32,54 @@ diff --git a/crates/sunrise-gameplay-common/src/game/interface/developer_launch.
 -                || !self.execution_role.is_client())
 -        {
 -            return Err(
--                sunrise_game_data::lang::get("sunrise.developer_offline.single_player").into(),
+-                sunrise_client::lang::get("sunrise.developer_offline.single_player").into(),
 -            );
 -        }
-+        // OFFLINE-PATCH: upstream refused `--server` and every session file here.
-+        // The flag means "no account", not "no network": without it the same game
-+        // plays offline already, so this took away only multiplayer and the LAN.
-+        // A no-op, so the call site and the upstream shape stay recognisable.
++        // OFFLINE-PATCH: --developer-single-player starts a session that is never authenticated, which is
++        // what makes offline play work; refusing a server or a file there only breaks that same offline
++        // session. The session stays `None`, so a hosted world stays offline-mode.
          Ok(())
      }
  }
-diff --git a/crates/sunrise-client-gameplay/src/game/interface/developer_launch_client.rs b/crates/sunrise-client-gameplay/src/game/interface/developer_launch_client.rs
---- a/crates/sunrise-client-gameplay/src/game/interface/developer_launch_client.rs
-+++ b/crates/sunrise-client-gameplay/src/game/interface/developer_launch_client.rs
-@@ -19,11 +19,9 @@
-         realm: bool,
-         list_name: Option<&str>,
-     ) -> Result<()> {
--        if local.is_none() && self.common.options.developer_single_player {
--            return Err(
--                sunrise_game_data::lang::get("sunrise.developer_offline.single_player").into(),
--            );
--        }
-+        // OFFLINE-PATCH: upstream refused every remote server here -- including a
-+        // LAN world's, which travels this path with `local` empty. Without a
-+        // session the join goes out unsigned, under the player's offline UUID.
-         self.connect_remote_session(address, name, local, cookies, lan, realm, list_name)
-     }
- }
-diff --git a/crates/sunrise-gameplay/src/game/interface/developer_launch_server.rs b/crates/sunrise-gameplay/src/game/interface/developer_launch_server.rs
---- a/crates/sunrise-gameplay/src/game/interface/developer_launch_server.rs
-+++ b/crates/sunrise-gameplay/src/game/interface/developer_launch_server.rs
-@@ -11,11 +11,11 @@
+@@ -28,11 +21,8 @@
          net: NetConfig,
          config: HubConfig,
      ) -> Result<()> {
--        if self.common.options.developer_single_player && net.listen {
+-        if self.options.developer_single_player && net.listen {
 -            return Err(
--                sunrise_game_data::lang::get("sunrise.developer_offline.single_player").into(),
+-                sunrise_client::lang::get("sunrise.developer_offline.single_player").into(),
 -            );
 -        }
-+        // OFFLINE-PATCH: upstream refused this with
-+        // "Offline developer session: single-player only." An offline host may
-+        // open its world to the LAN now: with no session, `OnlineMode::lan()`
-+        // returns None, so config.online stays empty and guests log in as
-+        // their offline UUIDs -- exactly a LAN world with an offline host.
++        // OFFLINE-PATCH: the offline session may open its world to the LAN. `OnlineMode::lan()` still
++        // returns `None` because the session is `None`, so guests keep logging in with offline UUIDs.
          self.start_lan_hub(settings, net, config)
      }
+     /// Join single player's integrated server through memory.
+@@ -53,11 +43,7 @@
+         realm: bool,
+         list_name: Option<&str>,
+     ) -> Result<()> {
+-        if local.is_none() && self.options.developer_single_player {
+-            return Err(
+-                sunrise_client::lang::get("sunrise.developer_offline.single_player").into(),
+-            );
+-        }
++        // OFFLINE-PATCH: the offline session may join a server as a guest, same as it may host one.
+         self.connect_remote_session(address, name, local, cookies, lan, realm, list_name)
+     }
  }
-diff --git a/crates/sunrise-gameplay/src/game/world/integrated.rs b/crates/sunrise-gameplay/src/game/world/integrated.rs
---- a/crates/sunrise-gameplay/src/game/world/integrated.rs
-+++ b/crates/sunrise-gameplay/src/game/world/integrated.rs
-@@ -728,11 +728,9 @@
+--- a/crates/sunrise-client/src/game/world/integrated.rs
++++ b/crates/sunrise-client/src/game/world/integrated.rs
+@@ -1245,11 +1245,7 @@
      /// one) and announce the world. The socket is bound at once so a busy
      /// port fails here; the hub starts listening once it is at hand.
-     pub fn publish(&mut self, settings: LanSettings) -> std::result::Result<u16, String> {
--        if self.common.options.developer_single_player {
--            return Err(sunrise_game_data::lang::get(
+     pub(super) fn publish(&mut self, settings: LanSettings) -> std::result::Result<u16, String> {
+-        if self.options.developer_single_player {
+-            return Err(sunrise_client::lang::get(
 -                "sunrise.developer_offline.single_player",
 -            ));
 -        }
-+        // OFFLINE-PATCH: upstream refused this for an offline session. With no
-+        // session the hub still runs in offline mode (config.online stays empty),
-+        // so guests join under their offline UUIDs and nobody is verified.
-         let Some(s) = self.server.serving.as_mut() else {
++        // OFFLINE-PATCH: `publishServer` from an offline session: the world still opens in offline mode.
+         let Some(s) = self.serving.as_mut() else {
              return Err("not an integrated server".into());
          };

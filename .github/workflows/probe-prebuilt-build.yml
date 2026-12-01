@@ -1,0 +1,189 @@
+# 探针：上游自己的 prebuilt 布局能不能编出「打了离线补丁、且和官方 native mod 同 build」的本体。
+#
+# 为什么要走这条路，而不是 `cargo build -p sunrise-official`：
+# 官方版本目录里躺的不是一个单体可执行文件，而是
+#     sunrise-client            7,752 B        ← 壳，dlopen 下面这些
+#     libsunrise_mod_host.so    162 MB         ← 游戏本体 + mod host
+#     libsunrise_official.so / libsunrise_patch.so / libmod_*.so ...
+# 这个布局由上游 tools/prebuilt_game.py build 产出（源码注释：「sunrise-client as a
+# Rust dylib plus every crate's metadata」）。`cargo build -p sunrise-official` 出的是
+# 145 MB 单体 bin，里面没有 native-mods.json / libmod_ 那套加载逻辑，实测第三方
+# native mod 一个都不加载 —— 所以那条路不能拿来做「带 mod 的离线包」。
+#
+# 为什么钉 ba1f24e（2026-11-26）：
+# 每个 native mod 的 identity 里记着它是对哪个 build 编的，加载时严格比较
+# （native_libraries.rs: `identity.build != GAME_BUILD_ID` → 拒载）。官方三个 mod 只
+# 有这一版，所以跑它们的本体必须由这个 commit 编出来。
+#
+# 补丁会改源码，commit sha 必然变，于是 GAME_BUILD_ID 也会跟着变，mod 就全拒载。
+# 这里把 prebuilt_game.py 里那一行改成「环境变量优先」，再显式传 ba1f24 —— 身份
+# 声明和真实源码只差这四处注释与删除，正是我们要的效果。
+#
+# 这一轮不发布任何东西：只证明能编、产物长什么样、identity 对不对。
+name: Probe the prebuilt game build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '上游 commit（默认 ba1f24e：官方 native mod 就是按它编的）'
+        type: string
+        default: 'ba1f24e4ad41246b558230aa665539dc768b1287'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: h-rust-prebuilt-probe
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: sunrise-org/sunrise
+  PATCH: sunrise/offline-account.patch
+
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the pinned commit and make it a local git repo
+        env:
+          REF: ${{ inputs.ref || 'ba1f24e4ad41246b558230aa665539dc768b1287' }}
+        run: |
+          set -euo pipefail
+          # 为什么不 `git clone`：上游仓库带全历史要下几个 GB，而 GitHub 也不保证能
+          # 按裸 sha `fetch`。codeload 的 tarball 拿到的就是该 commit 的树，解出来自己
+          # `git init` 再 commit 一次，`git archive HEAD` 照样能用 —— prebuilt_game.py
+          # 的 stage() 只要有 .git、能取出「已提交的内容」即可，不要求那是不是上游的 sha。
+          curl -fsSL --retry 3 -o upstream.tar.gz \
+            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${REF}"
+          mkdir -p upstream
+          tar -xzf upstream.tar.gz -C upstream --strip-components=1 --no-same-owner --touch
+          echo "files: $(find upstream -type f | wc -l)"
+          echo "rust pin: $(tr -d '[:space:]' < upstream/tools/ci/rust-version)"
+
+      - name: Apply the patch and commit it
+        run: |
+          set -euo pipefail
+          P="$(pwd)/$PATCH"
+          if ! patch -p1 -d upstream --dry-run --forward --no-backup-if-mismatch < "$P"; then
+            echo "::error::the patch no longer applies to this commit -- rebase $PATCH"
+            exit 1
+          fi
+          patch -p1 -d upstream --forward --no-backup-if-mismatch < "$P"
+          marks=$(grep -rc "OFFLINE-PATCH" \
+            upstream/crates/sunrise-client/src/game/interface/developer_launch.rs \
+            upstream/crates/sunrise-client/src/game/world/integrated.rs | awk -F: '{s+=$2} END {print s}')
+          echo "OFFLINE-PATCH markers: $marks"
+          test "$marks" = "4" || { echo "::error::expected 4 OFFLINE-PATCH markers, got $marks"; exit 1; }
+          cd upstream
+          git init -q
+          git add -A -f .
+          git -c user.email=ci@h-rust.invalid -c user.name=h-rust \
+            commit -q -m "offline-account.patch on top of ${REF:-ba1f24e}"
+          echo "commit: $(git rev-parse HEAD) files: $(git ls-files | wc -l)"
+          # stage() 用 `git archive HEAD` 取源码，所以它看到的必须正好是补丁后的树。
+          git archive --format=tar HEAD | tar -tf - | wc -l
+
+      - name: Rust toolchain (upstream's pin, not stable)
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < upstream/tools/ci/rust-version)
+          echo "upstream pins rust $version"
+          curl -fsSL --retry 3 https://sh.rustup.rs -o rustup.sh
+          sh rustup.sh -y --profile minimal --default-toolchain none
+          . "$HOME/.cargo/env"
+          rustup toolchain install "$version" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+
+      - name: ALSA and udev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+
+      - name: Build the prebuilt game
+        env:
+          # 身份声明固定成官方 mod 认得的那一版；见文件头的说明。
+          SUNRISE_GAME_BUILD_ID: ba1f24e4ad41246b558230aa665539dc768b1287
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd upstream
+          # prebuilt_game.py 把 head() 写死进子进程环境，字典字面量会盖掉外面的同名变量；
+          # 改成环境变量优先，才能让产物自称 ba1f24。
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("tools/prebuilt_game.py")
+          s = p.read_text(encoding="utf-8")
+          old = '"SUNRISE_GAME_BUILD_ID": head(),'
+          new = '"SUNRISE_GAME_BUILD_ID": os.environ.get("SUNRISE_GAME_BUILD_ID") or head(),'
+          if old not in s:
+              raise SystemExit(f"prebuilt_game.py no longer contains {old!r}")
+          p.write_text(s.replace(old, new, 1), encoding="utf-8")
+          print("patched the build id line")
+          PY
+          grep -n "SUNRISE_GAME_BUILD_ID" tools/prebuilt_game.py
+          start=$(date +%s)
+          python3 tools/prebuilt_game.py build ../prebuilt
+          echo "build took $(( $(date +%s) - start ))s"
+
+      - name: What came out
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/prebuilt"
+          echo "=== top level:"; ls -la "$OUT"
+          echo "=== deps (largest 25):"
+          ls -lS "$OUT/deps" | head -26 || true
+          echo "=== host:"; ls -l "$OUT/host" | head
+          echo "=== identity:"
+          python3 - "$OUT/sunrise-prebuilt.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          for k in ("commit", "side", "target", "package_format", "rust", "slices"):
+              v = d.get(k)
+              print(k + ":", json.dumps(v)[:600] if isinstance(v, (dict, list)) else v)
+          PY
+          {
+            echo "### prebuilt probe"
+            echo ""
+            echo "- upstream: \`${UPSTREAM_REPO}@${{ inputs.ref || 'ba1f24e4ad41246b558230aa665539dc768b1287' }}\`"
+            echo "- SUNRISE_GAME_BUILD_ID: ba1f24e4ad41246b558230aa665539dc768b1287"
+            echo "- prebuilt/: $(du -sh "$OUT" | cut -f1)"
+            echo "- deps files: $(find "$OUT/deps" -maxdepth 1 -type f | wc -l)"
+            echo ""
+            echo '```'
+            ls -lS "$OUT/deps" | head -30 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the mod host library
+        # 只要这一个：官方目录里的 libsunrise_mod_host.so 是 162 MB，游戏本体就在里面，
+        # 补丁改的四处拒绝也编在它身上。壳和别的 .so 可以继续用官方的。
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          # cargo 把 dylib 放在 deps/ 里，名字可能带 hash。
+          cp prebuilt/deps/libsunrise_mod_host*.so out/ || {
+            echo "::error::no libsunrise_mod_host*.so in prebuilt/deps"
+            ls prebuilt/deps | head -40
+            exit 1
+          }
+          cp prebuilt/sunrise-prebuilt.json out/
+          ls -l out
+          python3 - out/sunrise-prebuilt.json <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          print("commit:", d.get("commit"))
+          print("rust:", d.get("rust"))
+          PY
+          ( cd out && sha256sum * > SHA256SUMS ) || true
+          cat out/SHA256SUMS || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-probe-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
