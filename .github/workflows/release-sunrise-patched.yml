@@ -149,10 +149,12 @@ jobs:
       - name: Package
         run: |
           set -euo pipefail
+          # 每个 step 都从仓库根开始，上一步的 `cd src` 不会留到这里 —— 所以用 $PATCH
+          # （相对仓库根），不要再写 ../sunrise/…。
           stamp=$(TZ=CST-8 date +%Y%m%d-%H%M)
           short=$(git rev-parse --short HEAD)
           name="sunrise-patched-${short}-${stamp}.tar.gz"
-          cp ../sunrise/offline-account.patch dist/OFFLINE-PATCH.diff
+          cp "$PATCH" dist/OFFLINE-PATCH.diff
           # -C dist . 不套壳目录：解开就是五个二进制 + 那份 patch。
           tar -czf "$name" -C dist --sort=name .
           echo "ASSET=$name" >> "$GITHUB_ENV"
