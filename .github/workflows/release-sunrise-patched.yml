@@ -3,7 +3,7 @@
 # 为什么现在才可能有这条链：探针（probe-game-build.yml，run 46588242415）证明公开源码
 # 能在 GitHub 托管 runner 上编出 sunrise-official，14 分钟，最高 GLIBC 2.35。
 #
-# 产出是 5 个二进制，平铺在一个 tar.gz 里（不套壳目录），解开直接覆盖到
+# 产出平铺在一个 tar.gz 里（不套壳目录），解开直接覆盖到
 # <离线包>/data/versions/<tag>/ 下的同名文件即可 —— 那个目录里本来就躺着官方的这一套。
 #
 #   sunrise-client        ← 由 sunrise-official 改名而来（上游 game-build.yml 同款做法）
@@ -11,6 +11,9 @@
 #   sunrise-prepare
 #   sunrise-server
 #   sunrise-port-pack
+#   sunrise-native-mods/<id>/   ← 程序内置的 controllers / video-plus 的包（只有 toml 和素材）
+#
+# 最后那个目录不能少：sunrise-official 启动时会去程序旁边找它，缺了直接退出，窗口都不开。
 #
 # 先过一道闸：`cargo tree -p sunrise-official -i <crate>`。补丁改的是三个 gameplay crate
 # （sunrise-gameplay-common / sunrise-client-gameplay / sunrise-gameplay），本体是
@@ -146,6 +149,43 @@ jobs:
             echo "- glibc symbol max: $(objdump -T sunrise-client | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Built-in mods the program loads from its own folder
+        # sunrise-official 把 controllers / video-plus 编在程序里（`builtin = true`），启动时
+        # 会在程序旁边的 `sunrise-native-mods/<id>/` 找它们的包；找不到就退出：
+        #   Sunrise: Compiled native mods cannot be loaded: sunrise_controllers 0.1.0: ... os error 2
+        # 上游 `xtask package` 干这件事，但它同时要求 `exporters/manifest.json`（要用
+        # sunrise-prepare compile-exporters 编 Java 类）和 `git archive HEAD`，为了两个
+        # toml 把 Java 链搬进这条 workflow 不值得。这里照 copy_builtins 的白名单自己搬：
+        # 只取 sunrise-mod.toml / pack.png / assets / data，源码不进包 —— 这两个 mod 没有
+        # `[native]` 段，不编译任何东西。
+        run: |
+          set -euo pipefail
+          for dir in src/extras/mods/*/ src/extras/libraries/*/; do
+            [ -f "$dir/sunrise-mod.toml" ] || continue
+            grep -Eq '^[[:space:]]*builtin[[:space:]]*=[[:space:]]*true' "$dir/sunrise-mod.toml" || continue
+            id=$(sed -n 's/^[[:space:]]*id[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/sunrise-mod.toml" | head -1)
+            [ -n "$id" ] || { echo "::error::$dir has builtin = true but no id"; exit 1; }
+            out="dist/sunrise-native-mods/$id"
+            mkdir -p "$out"
+            for item in sunrise-mod.toml pack.png assets data; do
+              if [ -e "$dir/$item" ]; then cp -R "$dir/$item" "$out/"; fi
+            done
+            echo "built-in mod: $id  <- $dir"
+          done
+          # 少了这个目录，客户端连窗口都不开 —— 宁可在这里断，也别让用户下到一个起不来的包。
+          test -f dist/sunrise-native-mods/sunrise_controllers/sunrise-mod.toml
+          test -f dist/sunrise-native-mods/sunrise_video_plus/sunrise-mod.toml
+          find dist/sunrise-native-mods -maxdepth 1 -mindepth 1 -type d | sort
+
+      - name: The program starts
+        # 上游 game-build.yml 同款判据。前面那堆 native mod 只在真要开窗口时才查，--help
+        # 不碰它们，所以这一条只证明二进制自身没编坏。
+        run: |
+          set -euo pipefail
+          ./dist/sunrise-client --help | grep -q -- '--resources'
+          ./dist/sunrise-ctl --help > /dev/null
+          ./dist/sunrise-prepare --help | grep -q -- '--minecraft-dir'
+
       - name: Package
         run: |
           set -euo pipefail
@@ -155,10 +195,11 @@ jobs:
           short=$(git rev-parse --short HEAD)
           name="sunrise-patched-${short}-${stamp}.tar.gz"
           cp "$PATCH" dist/OFFLINE-PATCH.diff
-          # -C dist . 不套壳目录：解开就是五个二进制 + 那份 patch。
+          # -C dist . 不套壳目录：解开就是那几个程序和 sunrise-native-mods/，外加这份 patch。
           tar -czf "$name" -C dist --sort=name .
           echo "ASSET=$name" >> "$GITHUB_ENV"
           ls -l "$name"
+          du -sh dist
 
       - uses: actions/upload-artifact@v4
         with:
