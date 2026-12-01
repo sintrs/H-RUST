@@ -101,7 +101,14 @@ jobs:
           # Upstream: `clippy --workspace --all-targets -- -D warnings`. Scoped to
           # the crate this patch touches, because warnings anywhere else are
           # upstream's business. A warning introduced by the patch still fails.
-          cargo +stable clippy -p sunrise-client --all-targets -- -D warnings 2>&1 | tee /tmp/clippy.log | tail -100
+          #
+          # --no-deps matters: `-p` alone still runs clippy-driver over path
+          # dependencies (registry crates are capped by --cap-lints, path
+          # dependencies are not), so a warning in sunrise-client-gameplay failed
+          # this gate while the patch was innocent. Upstream's 11-28 entities
+          # refactor left an `if .. { true } else { false }` in pick_entity.rs,
+          # which -D warnings turns into needless_bool. Their code, their fix.
+          cargo +stable clippy -p sunrise-client --all-targets --no-deps -- -D warnings 2>&1 | tee /tmp/clippy.log | tail -100
           ! grep -q '^error' /tmp/clippy.log
 
       - name: Report
