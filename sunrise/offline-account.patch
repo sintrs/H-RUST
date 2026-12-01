@@ -1,3 +1,15 @@
+# Offline patch: an offline session started with --developer-single-player may
+# open its world to the LAN and join servers.
+#
+# It removes four refusals and nothing else. The session stays `None` (option B):
+# with no session `OnlineMode::lan()` returns `None`, so a hosted world stays in
+# offline mode and guests log in under their offline UUIDs.
+#
+# `lan/mod.rs` and `launch_options.rs` are deliberately untouched. Handing the
+# offline session a placeholder token made `OnlineMode::lan()` return a key pair,
+# which turned the LAN world into an online-mode one -- every guest was then sent
+# to the Mojang session service, where an offline name can never be verified.
+#
 diff --git a/crates/sunrise-client/src/game/interface/developer_launch.rs b/crates/sunrise-client/src/game/interface/developer_launch.rs
 index f52ad86..53083be 100644
 --- a/crates/sunrise-client/src/game/interface/developer_launch.rs
@@ -16,10 +28,10 @@ index f52ad86..53083be 100644
 -                sunrise_client::lang::get("sunrise.developer_offline.single_player").into(),
 -            );
 -        }
-+        // OFFLINE-PATCH: was "developer single player refuses --server and every
-+        // session file". An offline build is the only way to play without an
-+        // account, so it must be allowed to reach multiplayer. Kept as a no-op so
-+        // the call site and the upstream shape stay recognisable on rebase.
++        // OFFLINE-PATCH: upstream refused `--server` and every session file here.
++        // The flag means "no account", not "no network": without it the same game
++        // plays offline already, so this took away only multiplayer and the LAN.
++        // A no-op, so the call site and the upstream shape stay recognisable.
 +        let _ = self;
          Ok(())
      }
@@ -34,10 +46,10 @@ index f52ad86..53083be 100644
 -            );
 -        }
 +        // OFFLINE-PATCH: upstream refused this with
-+        // "Offline developer session: single-player only." An offline host is
-+        // allowed to open its world to the LAN now. It authenticates nobody
-+        // (NetConfig.online is an offline OnlineMode), which is exactly what a
-+        // LAN world with an offline host is.
++        // "Offline developer session: single-player only." An offline host may
++        // open its world to the LAN now: with no session, `OnlineMode::lan()`
++        // returns None, so config.online stays empty and guests log in as
++        // their offline UUIDs -- exactly a LAN world with an offline host.
          self.start_lan_hub(settings, net, config)
      }
      /// Join single player's integrated server through memory.
@@ -50,64 +62,13 @@ index f52ad86..53083be 100644
 -                sunrise_client::lang::get("sunrise.developer_offline.single_player").into(),
 -            );
 -        }
-+        // OFFLINE-PATCH: upstream refused every remote server here. Offline
-+        // joining is what the offline build is for; the Mojang session service is
-+        // skipped for an offline account (the handshake goes out unsigned).
++        // OFFLINE-PATCH: upstream refused every remote server here -- including a
++        // LAN world's, which travels this path with `local` empty. Without a
++        // session the join goes out unsigned, under the player's offline UUID.
 +        let _ = &local;
          self.connect_remote_session(address, name, local, cookies, lan, realm, list_name)
      }
  }
-diff --git a/crates/sunrise-client/src/game/runtime/launch_options.rs b/crates/sunrise-client/src/game/runtime/launch_options.rs
-index 12bede6..f90e2ba 100644
---- a/crates/sunrise-client/src/game/runtime/launch_options.rs
-+++ b/crates/sunrise-client/src/game/runtime/launch_options.rs
-@@ -108,6 +108,11 @@ impl Options {
-         // The launcher's account: online-mode servers need it. A bad file
-         // only leaves the game offline.
-         let session = if o.developer_single_player {
-+            // OFFLINE-PATCH: was `Ok(None)`, which left `auth::current()` empty so
-+            // every account-keyed path (LAN hosting, guest verification, the
-+            // multiplayer button) was dead. The offline account is installed
-+            // below, once the game folder is the working directory and the
-+            // offline name is readable from it.
-             Ok(None)
-         } else if o.session_stdin {
-             let mut text = String::new();
-@@ -144,6 +149,34 @@ impl Options {
-                 .and_then(|()| std::env::set_current_dir(&dir))
-                 .map_err(|e| format!("game folder {}: {e}", dir.display()))?;
-         }
-+        // OFFLINE-PATCH: install the offline account now that the game folder is
-+        // the working directory, so the name comes from (and is kept in) the
-+        // player's own `sunrise-player.txt`. `--name` / SUNRISE_PLAYER_NAME still
-+        // win, and the UUID is Java's `OfflinePlayer:<name>` one, so the same name
-+        // is the same identity across runs and across saves.
-+        //
-+        // It is a real `AuthSession` with a placeholder token: that token is only
-+        // ever handed to the Mojang session service when joining an online-mode
-+        // server, which an offline client cannot be authenticated for. It is
-+        // never written anywhere (see `AuthSession`'s Debug, and load/parse are
-+        // the only readers).
-+        if o.developer_single_player {
-+            let name = o.player_name();
-+            let uuid = sunrise_core::md5::offline_uuid(&name);
-+            sunrise_client::auth::set_current(sunrise_client::auth::AuthSession::new(
-+                &name,
-+                uuid,
-+                "offline",
-+            ));
-+            // No profile key pair: `getCertificates` is a Microsoft service call
-+            // there is no account for, and the chat-session path only asks for
-+            // keys when the server is in online mode (remote_chat.rs), which an
-+            // offline world and an offline LAN are not.
-+            //
-+            // The title-screen toast is left to the launcher's own
-+            // SUNRISE_OFFLINE_REASON (as before this patch): an offline build is
-+            // the normal way to play here, so it need not announce itself.
-+        }
-         // Vanilla's quick play (Main, QuickPlay.joinSingleplayerWorld): only a
-         // world that exists opens; else the title screen. --world also creates one.
-         if let Some(world) = o.quick_play.take() {
 diff --git a/crates/sunrise-client/src/game/world/integrated.rs b/crates/sunrise-client/src/game/world/integrated.rs
 index 68da0ea..3dce0fe 100644
 --- a/crates/sunrise-client/src/game/world/integrated.rs
@@ -121,25 +82,9 @@ index 68da0ea..3dce0fe 100644
 -                "sunrise.developer_offline.single_player",
 -            ));
 -        }
-+        // OFFLINE-PATCH: upstream refused this for an offline session. Offline LAN
-+        // hosting is a supported mode now; the hub simply runs in offline
-+        // online-mode (no session service to verify guests with).
++        // OFFLINE-PATCH: upstream refused this for an offline session. With no
++        // session the hub still runs in offline mode (config.online stays empty),
++        // so guests join under their offline UUIDs and nobody is verified.
          let Some(s) = self.serving.as_mut() else {
              return Err("not an integrated server".into());
          };
-diff --git a/crates/sunrise-client/src/lan/mod.rs b/crates/sunrise-client/src/lan/mod.rs
-index cbbaba1..946c169 100644
---- a/crates/sunrise-client/src/lan/mod.rs
-+++ b/crates/sunrise-client/src/lan/mod.rs
-@@ -211,7 +211,10 @@ impl OnlineMode {
-     /// friends world authenticates its guests when the host is signed in;
-     /// an offline name hosts in offline mode.
-     pub fn lan() -> Option<Arc<Self>> {
--        crate::auth::current()?;
-+        // OFFLINE-PATCH: was `crate::auth::current()?`, which dropped an offline
-+        // host to no online mode at all. A LAN world only needs the key pair the
-+        // hello carries; an offline host verifies nobody, as the comment above
-+        // already says ("an offline name hosts in offline mode").
-         Self::generate(false)
-             .map_err(|e| log::warn!("LAN stays in offline mode: {e}"))
-             .ok()

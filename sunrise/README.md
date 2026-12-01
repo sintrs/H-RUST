@@ -70,8 +70,9 @@ Ok(None)   // 没有会话，但也没有任何拒绝
 - **局域网开放**：`publish()` 里那处拒绝是 flag 触发的，没有 flag 就不进那个分支。
 
 `auth::current()` 确实是空的，但空的后果只是「按离线模式办」，不是「禁止联网」。
-把顺序搞反了就会以为必须造一个 `AuthSession`——**那才是 `offline-account.patch` 想做的事，
-而它其实不必要。**
+把顺序搞反了就会以为必须造一个 `AuthSession`——**`offline-account.patch` 的第一版就是
+这么写的，结果离线 LAN 反而废了**：有了会话，`OnlineMode::lan()` 就发 hello 并要客人过
+Mojang 验证，离线名永远验不过。它现在只拆拦截、不造会话。
 
 ### Horizon 也是这么绕过去的
 
@@ -139,15 +140,17 @@ resources: if sibling.join("sunrise-resources.json").exists() {
 早期那版把资源硬链接镜像到 `./resources/` 是误判——闸门不在资源上，白搭一份 694 MB 的目录树。
 
 ## 那 `offline-account.patch` 呢
-留着，但**不是必需品**。它是「如果哪天必须走启动器 Play 按钮」时的备用路线：
-造一个离线 `AuthSession`、拆掉五处拦截。
+留着，但**不是必需品**。它是「如果哪天必须走启动器 Play 按钮、又改不了启动器」时的备用
+路线：**只拆四处拦截，不造会话**——会话为空正是离线模式的来源。
 
-- 145 行，4 个文件，全部在 `crates/sunrise-client/`，**不动 `launcher/`**。
-- 每处带 `OFFLINE-PATCH:` 注释（共 7 处），方便对着上游 rebase。
-- `AuthSession::new(name, uuid, token)` 本来就是 public（注释写着 "For tests and
-  harnesses"），UUID 用 `sunrise_core::md5::offline_uuid(name)`。
-- 已验证：`git apply --check` 干净、`cargo check` 过、`clippy -D warnings` 过
-  （workflow `check-sunrise-offline-patch.yml`，两轮全绿）。
+- 90 行，2 个文件，全部在 `crates/sunrise-client/`，**不动 `launcher/`**：
+  `game/interface/developer_launch.rs` 三处（启动校验、开局域网、连远程），
+  `game/world/integrated.rs` 一处（`publish()`）。
+- 每处带 `OFFLINE-PATCH:` 注释（共 4 处），方便对着上游 rebase。
+- `join_server` 那处不能省：局域网客人也走这条路径（`local` 为空），只拆主机侧的话
+  客人进不来。
+- 已验证：`git apply --check` 干净（对着上游 `developer_launch.rs` 原文核对过）；
+  `cargo check` / `clippy -D warnings` 待重跑（workflow `check-sunrise-offline-patch.yml`）。
 
 为什么没在用：**公开源码编不出本体。** `Cargo.toml` 声明 78 个 workspace members，
 其中 44 个目录不存在——包括真正的游戏二进制 `sunrise-official`、`sunrise-protocol`、
@@ -326,7 +329,7 @@ Sunrise 的 bug。冒烟脚本把这类失败识别成 `skipped`，不判失败�
 | `check-launch-option.py` | 断某个选项还在 Launch API 里 |
 | `probe-cli.sh` | 打印启动器/本体的命令行形状（排查用） |
 | `offline-wrapper.sh` | 滤掉 `--developer-single-player`（走启动器时的保险） |
-| `offline-account.patch` | 备用：离线账号 + 拆五处拦截。编译已验证，产物未使用 |
+| `offline-account.patch` | 备用：拆四处拦截（不造会话）。编译已验证，产物未使用 |
 
 ## 用法
 
@@ -353,8 +356,8 @@ tar -xzf sunrise-linux-x86_64-offline-*.tar.gz
 又要有多人/LAN，就把该 profile 的 launch 命令挂到 `offline-wrapper.sh` 上。
 
 **注意**：`offline-account.patch` 现在没用在产物里——不需要它。留着是因为它把
-「如何在不改二进制的前提下造离线账号」这条路写清楚了，万一上游哪天改了「不传 flag
-就报错」，它就是下一手。
+「带 `--developer-single-player` 时怎么放行联网」这条路写清楚了，万一哪天必须走
+启动器 Play 又改不了启动器，它就是下一手。
 
 ## 许可
 
