@@ -173,8 +173,11 @@ online mode，客人全被送去 Mojang、离线名永远验不过。
   `OFFLINE-PATCH` 标记，空跑会得 0 而失败）
 - ✅ 本地交叉验证：新补丁对 `fba938d` 的四个文件 `patch -p1 --dry-run` 与
   `git apply --check` 都干净，贴完与逐字改写的结果 `diff -r` 完全一致
-- ⏳ `cargo check` / `clippy -D warnings`（四个 crate）等 CI 重跑；**功能仍未实测**，
-  判据是主机开 LAN 后日志里没有 `User Authenticator #N` 线程
+- ✅ 补丁检查全绿：run `46598301745`（9m33s）——`patch -p1` 贴上、4 个标记齐、
+  `cargo check` 与 `clippy -D warnings` 在四个 crate 上全过。lint 里放行了
+  `clippy::needless_bool` 一条：上游 `pick_entity.rs:19` 的 `if .. { true } else { false }`
+  在 `fba938d` 和今天的 `main` 上都在，不是补丁的事；上游清掉后把这行删掉
+- ❌ **功能仍未实测**：判据是主机开 LAN 后日志里没有 `User Authenticator #N` 线程
 - ✅ `PLAY-OFFLINE.sh` 能起本体（`--launch-api` 返回正常，`--quickPlayMultiplayer`
   在 options 里）
 - ✅ `PLAY-OFFLINE.sh` 的资源发现：未准备 → 退出码 1 + 明确提示；已准备 → 正确注入
