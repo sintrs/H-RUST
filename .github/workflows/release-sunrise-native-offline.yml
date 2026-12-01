@@ -7,12 +7,18 @@
 #   release-sunrise-native-offline.yml（本文件）先把两者做完，再把补丁版运行时换进 native
 #                                    版本目录，按 native pack 的版面打包发版
 #
-# 为什么只换一个文件就够：
-#   补丁只删 sunrise-client 这个 crate 里的四处联网拒绝，落地后只有 libsunrise_official.so
-#   变（654080 → 654104，+24 B），sunrise-client 壳(7752 B)、libstd-<hash>.so、
-#   libcrc_fast-<hash>.so 逐字节相同。2026-12-01 本机实测：官方 native-build 出的 8 个 .so
-#   原样不动 + 只把 official.so 换成补丁版 → 首帧 2466 ms，`content from 3 mod(s)`，
-#   frontier / supercam / dynamicfps 全部加载。整套替换和单换这一个的结果一样。
+# 为什么整套换运行时，而不是只换 libsunrise_official.so：
+#   补丁删的四处拒绝分散在三个 crate 里（sunrise-gameplay-common /
+#   sunrise-client-gameplay / sunrise-gameplay），其中一部分编进了
+#   libsunrise_mod_host.so（162 MB，游戏本体 + mod host），不是全在 654 KB 的
+#   official.so 里。2026-12-01 实测两次，结论差在上面：
+#     · 官方 native-build 的 8 个 + 补丁版 official.so → 能起、`content from 3 mod(s)`，
+#       但加 --developer-single-player --server 仍然报 sunrise.developer_offline.single_player；
+#     · 把这一版编出来的 9 个文件整套覆盖 → 同样的参数不再被拒，首帧 2104 ms，3 mod 照常加载。
+#   所以第一次「只换一个就够」的结论是错的：那次只验了能起，没验补丁真生效。
+#
+# 换进去的是同一批文件，不是"再编一个本体"：这些 .so 与 native-build 那份的差别只是
+# 构建指纹（mod_host 162,369,952 vs 162,369,712 B 等），ABI 一致，混用能跑。
 #
 # 为什么补丁版本体必须由 ba1f24e + rust 1.99.1 编：
 #   每个 native mod 的 identity 里记着它针对哪个 build、哪个 rustc 编的，加载时严格比对
@@ -226,15 +232,19 @@ jobs:
           python3 tools/prebuilt_game.py build ../prebuilt
           echo "build took $(( $(date +%s) - start ))s"
 
-      - name: Collect the patched official runtime
+      - name: Collect the patched client runtime
         if: ${{ !inputs.dry_run }}
-        # 只留 libsunrise_official.so —— 这是补丁唯一落地的地方。其余 8 个文件留给
-        # native-build 自己出的那份，不去动它（本机实测两者可以混用）。
+        # 整份运行时都要，不是只挑 libsunrise_official.so。
         #
-        # 产物不在 prebuilt/ 根下（第一次跑就是栽在 cp prebuilt/libsunrise_official.so
-        # 报 No such file）。权威位置是 sunrise-prebuilt.json 的 slices.runtime ——
-        # 那就是启动器安装进版本目录的那一份，和 release-sunrise-patched.yml 取件同一个源。
-        # 万一那个结构变了，再按名字在整个 prebuilt/ 里找唯一一个。
+        # 2026-12-01 实测纠正：补丁删的四处拒绝分散在三个 crate 里，其中一部分编进了
+        # libsunrise_mod_host.so（162 MB，游戏本体 + mod host），不是全在 654 KB 的
+        # official.so 里。只换 official.so 时，`--developer-single-player --server` 照样
+        # 报 sunrise.developer_offline.single_player；把这一版编出来的 9 个文件整套覆盖
+        # 过去，同样的参数就不再被拒（首帧 2104 ms，3 mod 照常加载）。所以按 patched 链
+        # 的同一份 slices.runtime 整套取件、整套覆盖，不挑文件。
+        #
+        # 位置也不在 prebuilt/ 根下（第一次跑就是栽在 cp prebuilt/libsunrise_official.so
+        # 报 No such file）。权威来源是 sunrise-prebuilt.json 的 slices.runtime。
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/patched"
@@ -244,22 +254,35 @@ jobs:
           out = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "prebuilt"
           dst = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "patched"
           ident = json.loads((out / "sunrise-prebuilt.json").read_text())
-          picks = [i for i in ident["slices"]["runtime"]
-                   if os.path.basename(i) == "libsunrise_official.so"]
-          if len(picks) != 1:
-              picks = [str(p.relative_to(out)) for p in out.rglob("libsunrise_official.so")]
-          if len(picks) != 1:
-              raise SystemExit(f"expected exactly one libsunrise_official.so, found {picks}")
-          src = out / picks[0]
-          if not src.is_file():
-              raise SystemExit(f"slice entry points at a missing file: {picks[0]}")
-          shutil.copy2(src, dst / "libsunrise_official.so")
-          print(f"{src.stat().st_size:>12}  {picks[0]}")
+          copied = []
+          for item in ident["slices"]["runtime"]:
+              name = os.path.basename(item)
+              # 版本目录里没有 sunrise-prebuilt.json（启动器把它消化进自己的记录了）。
+              if name == "sunrise-prebuilt.json":
+                  continue
+              src = out / item
+              if not src.is_file():
+                  raise SystemExit(f"runtime slice entry missing: {item}")
+              shutil.copy2(src, dst / name)
+              copied.append(name)
+              print(f"{src.stat().st_size:>12}  {name}")
+          need = {"sunrise-client", "libsunrise_mod_host.so", "libsunrise_official.so",
+                  "libsunrise_core.so", "libsunrise_mod_runtime.so",
+                  "libmod_api.so", "libmod_vocab.so"}
+          missing = need - set(copied)
+          if missing:
+              raise SystemExit(f"runtime slice is missing {sorted(missing)}")
+          if not any(n.startswith("libstd-") for n in copied):
+              raise SystemExit("no libstd-*.so in the runtime slice")
           PY
           echo "PATCHED_DIR=$GITHUB_WORKSPACE/patched" >> "$GITHUB_ENV"
+          # 两个关键件各记一个 sha：一个证明补丁勾上了，一个证明整套运行时确实换过。
           PATCHED_SHA=$(sha256sum "$GITHUB_WORKSPACE/patched/libsunrise_official.so" | cut -d' ' -f1)
+          PATCHED_HOST_SHA=$(sha256sum "$GITHUB_WORKSPACE/patched/libsunrise_mod_host.so" | cut -d' ' -f1)
           echo "PATCHED_SHA=$PATCHED_SHA" >> "$GITHUB_ENV"
-          echo "patched libsunrise_official.so: $(stat -c %s "$GITHUB_WORKSPACE/patched/libsunrise_official.so") B  sha256=$PATCHED_SHA"
+          echo "PATCHED_HOST_SHA=$PATCHED_HOST_SHA" >> "$GITHUB_ENV"
+          echo "official.so $(stat -c %s "$GITHUB_WORKSPACE/patched/libsunrise_official.so") B  sha256=$PATCHED_SHA"
+          echo "mod_host.so $(stat -c %s "$GITHUB_WORKSPACE/patched/libsunrise_mod_host.so") B  sha256=$PATCHED_HOST_SHA"
 
       - name: The build carries the identity the official mods name
         if: ${{ !inputs.dry_run }}
@@ -508,30 +531,39 @@ jobs:
             fi
             echo "产物：$native"
 
-            # ── 换补丁版运行时 ──
-            # 只覆盖 libsunrise_official.so。这个文件不在 native-mods.json 的 libraries
-            # 里（那里只有 4 个 mod 库），所以 make-native-pack.sh 的 sha256 对账不受影响。
-            echo "换上补丁版运行时："
-            echo "  之前 $(stat -c %s "$VERSIONS/$native/libsunrise_official.so") B"
-            cp "$PATCHED_DIR/libsunrise_official.so" "$VERSIONS/$native/libsunrise_official.so"
-            chmod 755 "$VERSIONS/$native/libsunrise_official.so"
-            echo "  之后 $(stat -c %s "$VERSIONS/$native/libsunrise_official.so") B"
+            # ── 整套换进补丁版运行时 ──
+            # 九个文件全换，不是只换 official.so：四处拒绝有一部分编在 mod_host 里，
+            # 只换 official.so 时仍然报 sunrise.developer_offline.single_player（实测）。
+            # 这些文件都不在 native-mods.json 的 libraries 里（那里只有 4 个 mod 库），
+            # 所以 make-native-pack.sh 的 sha256 对账不受影响。
+            echo "换进补丁版运行时（$PATCHED_DIR）："
+            for f in "$PATCHED_DIR"/*; do
+              name=$(basename "$f")
+              before=-; [[ -f "$VERSIONS/$native/$name" ]] && before=$(stat -c %s "$VERSIONS/$native/$name")
+              cp "$f" "$VERSIONS/$native/$name"
+              chmod 755 "$VERSIONS/$native/$name"
+              printf '  %-32s %10s -> %10s\n' "$name" "$before" "$(stat -c %s "$VERSIONS/$native/$name")"
+            done
             got=$(sha256sum "$VERSIONS/$native/libsunrise_official.so" | cut -d' ' -f1)
             if [[ "$got" != "$PATCHED_SHA" ]]; then
-              echo "::error::覆盖后 sha256 不是补丁链那个（$got != $PATCHED_SHA）"; failed+=("$tag"); continue
+              echo "::error::official.so 覆盖后 sha256 不对（$got != $PATCHED_SHA）"; failed+=("$tag"); continue
+            fi
+            gothost=$(sha256sum "$VERSIONS/$native/libsunrise_mod_host.so" | cut -d' ' -f1)
+            if [[ "$gothost" != "$PATCHED_HOST_SHA" ]]; then
+              echo "::error::mod_host.so 覆盖后 sha256 不对（$gothost != $PATCHED_HOST_SHA）"; failed+=("$tag"); continue
             fi
             # 补丁原文放进版本目录，跟着包一起发 —— 使用者能自己看改了什么。
             cp "$PATCH" "$VERSIONS/$native/OFFLINE-PATCH.diff"
 
-            # 冒烟：换了以后壳还要能在同目录 dlopen 到全部库。只证明装配没错，不开窗口。
+            # 冒烟：换完以后壳还要能在同目录 dlopen 到全部库。只证明装配没错，不开窗口。
             if ! ( cd "$VERSIONS/$native" && LD_LIBRARY_PATH=. ./sunrise-client --help >/dev/null 2>&1 ); then
               echo "::error::换过运行时之后 sunrise-client --help 起不来（ABI 不兼容？）"
               ( cd "$VERSIONS/$native" && LD_LIBRARY_PATH=. ldd ./sunrise-client || true )
               failed+=("$tag"); continue
             fi
-            echo "  壳能 dlopen，补丁勾上了"
+            echo "  壳能 dlopen，运行时是补丁链那一整份"
 
-            # 默认 MAX_GLIBC=2.35：任何一个 .so 超过就红（含刚换上的 official.so）。
+            # 默认 MAX_GLIBC=2.35：任何一个 .so 超过就红（含刚整套换上的那些）。
             if ! PATCHED_REF="$BUILD_ID" bash sunrise/make-native-pack.sh "$VERSIONS/$native" "$LAUNCHER_TGZ" package; then
               echo "::error::打包失败：$tag"; failed+=("$tag"); continue
             fi
@@ -572,18 +604,18 @@ jobs:
             tmpd="$RUNNER_TEMP/unpacked-check"
             rm -rf "$tmpd"; mkdir -p "$tmpd"
             tar -xzf "$a" -C "$tmpd"
-            of=$(find "$tmpd/data/versions" -maxdepth 2 -path '*/native-*/libsunrise_official.so' \
-                   -name 'libsunrise_official.so' 2>/dev/null | head -1 || true)
-            if [[ -z "$of" ]]; then
-              echo "::error::包里找不到 native 版本目录下的 libsunrise_official.so"
-            else
-              inzip=$(sha256sum "$of" | cut -d' ' -f1)
-              if [[ "$inzip" = "$PATCHED_SHA" ]]; then
-                echo "   包里的 libsunrise_official.so 是补丁版（$(stat -c %s "$of") B）"
+            for pair in "libsunrise_official.so:$PATCHED_SHA" "libsunrise_mod_host.so:$PATCHED_HOST_SHA"; do
+              name=${pair%%:*}; want=${pair#*:}
+              f=$(find "$tmpd/data/versions" -maxdepth 2 -path "*/native-*/$name" \
+                    -name "$name" 2>/dev/null | head -1 || true)
+              if [[ -z "$f" ]]; then
+                echo "::error::包里找不到 native 版本目录下的 $name"
+              elif [[ "$(sha256sum "$f" | cut -d' ' -f1)" = "$want" ]]; then
+                echo "   包里的 $name 是补丁链那一份（$(stat -c %s "$f") B）"
               else
-                echo "::error::包里的 official.so sha256=$inzip，期望 $PATCHED_SHA"
+                echo "::error::包里的 $name sha256=$(sha256sum "$f" | cut -d' ' -f1)，期望 $want"
               fi
-            fi
+            done
             rm -rf "$tmpd"
             if grep -q 'sunrise-data\.bin' <<< "$listing"; then
               echo "::warning::包里带上了 sunrise-data.bin（运行时缓存，不该进包）"
