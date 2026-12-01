@@ -103,6 +103,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
 
+      - name: Python 3.12 (22.04 ships 3.10, which has no tomllib)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Build the prebuilt game
         env:
           # 身份声明固定成官方 mod 认得的那一版；见文件头的说明。
