@@ -149,8 +149,11 @@ resources: if sibling.join("sunrise-resources.json").exists() {
 - 每处带 `OFFLINE-PATCH:` 注释（共 4 处），方便对着上游 rebase。
 - `join_server` 那处不能省：局域网客人也走这条路径（`local` 为空），只拆主机侧的话
   客人进不来。
-- 已验证：`git apply --check` 干净（对着上游 `developer_launch.rs` 原文核对过）；
-  `cargo check` / `clippy -D warnings` 待重跑（workflow `check-sunrise-offline-patch.yml`）。
+- 编译已验证：workflow `check-sunrise-offline-patch.yml` 全绿（run `46584671556`）——
+  `git apply` 干净、`cargo check -p sunrise-client --all-targets` 过、`clippy -D warnings` 过。
+  lint 那步带 `--no-deps`：`-p` 管不住路径依赖，上游 11-28 的 entities 重构在
+  `sunrise-client-gameplay` 里留了个 `needless_bool`，不关我们的事。
+- **功能未实测**：判据是主机开 LAN 后日志里没有 `User Authenticator #N` 线程。
 
 为什么没在用：**公开源码编不出本体。** `Cargo.toml` 声明 78 个 workspace members，
 其中 44 个目录不存在——包括真正的游戏二进制 `sunrise-official`、`sunrise-protocol`、
