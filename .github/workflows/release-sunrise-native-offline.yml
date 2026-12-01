@@ -1,0 +1,610 @@
+# 一条链出「含 native mod + 含离线补丁」的包：解开 → ./PLAY-OFFLINE.sh 直接进。
+#
+# 和旁边两条链的关系（步骤是复制过来的，那两条保持原样不动）：
+#
+#   release-sunrise-native-pack.yml  启动器自己编 native mod → 131 MB 的包，本体是官方原样
+#   release-sunrise-patched.yml      上游源码编本体 → 82.9 MB 的 9 个运行时文件，不含 mod
+#   release-sunrise-native-offline.yml（本文件）先把两者做完，再把补丁版运行时换进 native
+#                                    版本目录，按 native pack 的版面打包发版
+#
+# 为什么只换一个文件就够：
+#   补丁只删 sunrise-client 这个 crate 里的四处联网拒绝，落地后只有 libsunrise_official.so
+#   变（654080 → 654104，+24 B），sunrise-client 壳(7752 B)、libstd-<hash>.so、
+#   libcrc_fast-<hash>.so 逐字节相同。2026-12-01 本机实测：官方 native-build 出的 8 个 .so
+#   原样不动 + 只把 official.so 换成补丁版 → 首帧 2466 ms，`content from 3 mod(s)`，
+#   frontier / supercam / dynamicfps 全部加载。整套替换和单换这一个的结果一样。
+#
+# 为什么补丁版本体必须由 ba1f24e + rust 1.99.1 编：
+#   每个 native mod 的 identity 里记着它针对哪个 build、哪个 rustc 编的，加载时严格比对
+#   （native_libraries.rs: `identity.build != GAME_BUILD_ID`）；官方这三个 mod 只有一版，
+#   就是按 ba1f24e 编的。换 build 就得连 mod 一起重编，这条链的顺序也就没意义了。
+#
+# 体积：包里不含游戏资源（.local/sunrise-client/<mc>/，本机 2.0 GB），所以仍然是 131 MB。
+# 第一次跑要 ./run-offline.sh prepare，用使用者自己的 Minecraft 26.3 生成。
+#
+# 为什么跑在 ubuntu-22.04：
+#   launcher 二进制最高要 GLIBC_2.35，22.04 正好是 2.35；24.04 编出来的 libmod_frontier.so
+#   会把 atan2f 绑到 GLIBC_2.43，包拿到老发行版上直接起不来。make-native-pack.sh 里有闸门。
+name: Build an offline-ready Sunrise native pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '上游 commit（默认 ba1f24e：官方 native mod 就是按它编的，必须是完整 sha）'
+        type: string
+        default: 'ba1f24e4ad41246b558230aa665539dc768b1287'
+      builds:
+        description: '要编的 build tag，空格或逗号分隔；留空 = 自动取最新能凑齐的'
+        type: string
+        default: ''
+      mods:
+        description: 'mod 列表，slug@version，空格分隔；留空 = 在这个 build 上取各 mod 的最高可用版本'
+        type: string
+        default: ''
+      minecraft:
+        description: '这些 build 对应的 Minecraft 版本（只用来写 prepared 标记）'
+        type: string
+        default: '26.3'
+      launcher_tag:
+        # 1.3.9 是目前唯一「既能出包、又不碰账号」的版本。比它新的：
+        #   1.3.10 / 1.3.11 —— 产物校验拒掉「所有 mod 都只用 SDK 自带 API」的组合；
+        #   1.4.0 —— #710 修了校验、能出包，但 prepare 阶段要登录账号，离线自用包不能要。
+        # 本链在 CI 里不跑 prepare（只写 26 字节标记），但包里发给使用者之后要靠
+        # ./run-offline.sh prepare 生成资源，所以启动器版本仍然按这条来选。
+        description: '启动器 release tag（native-build 是它的子命令）；留空 = 自动取最新的 launcher@X.Y.Z'
+        type: string
+        default: 'launcher@1.3.9'
+      game_files:
+        description: '游戏文件：none = 不下载，只写 prepared 标记（省 1.9 GB）；real = 真下载 Minecraft 并 prepare'
+        type: choice
+        options:
+          - none
+          - real
+        default: none
+      publish:
+        description: '发到滚动 Release sunrise-native（旧附件会被替换）'
+        type: boolean
+        default: true
+      dry_run:
+        description: '只查注册表和版本，不下载不编译'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: h-rust-sunrise-native-offline
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: sunrise-org/sunrise
+  PATCH: sunrise/offline-account.patch
+
+jobs:
+  build:
+    name: Patch the runtime, compile the mods, pack
+    runs-on: ubuntu-22.04
+    # 两个编译器各约 25 分钟，加上装依赖和打包。给足余量但别让它无限挂着。
+    timeout-minutes: 300
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # ────────────────────────── 先编补丁版本体 ──────────────────────────
+
+      - name: Python 3.12 (22.04 ships 3.10, which has no tomllib)
+        # prebuilt_game.py 要 tomllib，22.04 自带的 3.10 没有。
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Fetch the pinned commit and make it a local git repo
+        if: ${{ !inputs.dry_run }}
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          # 必须给完整 sha：这个值会被当成 build identity 烘焙进二进制，mod 那边记的是
+          # 完整 40 位，写成分支名或简写就对不上。
+          if ! [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ref must be a full 40-char commit sha, got '$REF'"
+            exit 1
+          fi
+          echo "BUILD_ID=$REF" >> "$GITHUB_ENV"
+          # 不 clone：上游带全历史几个 GB，GitHub 也不保证能按裸 sha fetch。codeload 的
+          # tarball 就是这个 commit 的树，解出来自己 git init + commit 一次，
+          # `git archive HEAD` 照样能用 —— prebuilt_game.py 的 stage() 只要求源码在一个
+          # git 仓库里，不要求那是上游的 sha（身份由环境变量显式给出）。
+          curl -fsSL --retry 3 -o upstream.tar.gz \
+            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${REF}"
+          mkdir -p upstream
+          tar -xzf upstream.tar.gz -C upstream --strip-components=1 --no-same-owner --touch
+          echo "files: $(find upstream -type f | wc -l)"
+          echo "rust pin: $(tr -d '[:space:]' < upstream/tools/ci/rust-version)"
+
+      - name: Apply the patch and commit it
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          P="$(pwd)/$PATCH"
+          # `patch`, not `git apply`：upstream/ 在已 checkout 的仓库里，git 会按仓库根
+          # 解析补丁里的路径，打印 "Skipping patch" 然后返回 0 —— 那就是假绿。
+          if ! patch -p1 -d upstream --dry-run --forward --no-backup-if-mismatch < "$P"; then
+            echo "::error::the patch no longer applies to this commit -- rebase $PATCH"
+            exit 1
+          fi
+          patch -p1 -d upstream --forward --no-backup-if-mismatch < "$P"
+          marks=$(grep -rc "OFFLINE-PATCH" \
+            upstream/crates/sunrise-client/src/game/interface/developer_launch.rs \
+            upstream/crates/sunrise-client/src/game/world/integrated.rs | awk -F: '{s+=$2} END {print s}')
+          echo "OFFLINE-PATCH markers: $marks"
+          test "$marks" = "4" || { echo "::error::expected 4 OFFLINE-PATCH markers, got $marks"; exit 1; }
+          cd upstream
+          git init -q
+          git add -A -f .
+          git -c user.email=ci@h-rust.invalid -c user.name=h-rust \
+            commit -q -m "offline-account.patch on top of $BUILD_ID"
+          echo "patched commit: $(git rev-parse HEAD)"
+
+      - name: Rust toolchain (upstream's pin, not stable)
+        if: ${{ !inputs.dry_run }}
+        # 不是 stable：mod 的 identity 里记着 rustc 版本（1.99.1），加载时要求与本体
+        # 的 RUSTC_VERSION 逐字相等，并且两端必须共用同一个 libstd-<hash>.so。
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < upstream/tools/ci/rust-version)
+          echo "upstream pins rust $version"
+          curl -fsSL --retry 3 https://sh.rustup.rs -o rustup.sh
+          sh rustup.sh -y --profile minimal --default-toolchain none
+          . "$HOME/.cargo/env"
+          rustup toolchain install "$version" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+
+      # launcher 是 eframe 程序，只跑 CLI 子命令也要 X11/Wayland 的符号；编译侧还要
+      # -lasound -ludev。22.04 的包名是 libasound2，24.04 才叫 libasound2t64。
+      - name: Install the libraries the launcher and the compiler need
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential pkg-config binutils \
+            libasound2-dev libudev-dev \
+            libxkbcommon-x11-0 libxkbcommon0 libwayland-client0 libx11-xcb1 \
+            libxcb1 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
+            libxcb-render0 libxcb-render-util0 libxcb-shape0 libxcb-xkb1 \
+            libxcb-xinerama0 libgl1 libglx0 libegl1 libvulkan1 \
+            libfontconfig1 libfreetype6 libdbus-1-3 libasound2 libudev1
+
+      - name: Declare the build identity we want baked in
+        if: ${{ !inputs.dry_run }}
+        # 只改一处：prebuilt_game.py 把 SUNRISE_GAME_BUILD_ID 写死成 head() 塞进子进程
+        # 环境，而它就是 rustc 编 native_libraries.rs 时 `env!` 读到的值，也是 mod 加载时
+        # 比对的 GAME_BUILD_ID。补丁改了源码，head() 是补丁后的 sha，mod 会全拒载 ——
+        # 换成「环境变量优先」，显式传上游那一版。
+        #
+        # 不能顺手把 sunrise-prebuilt.json 的 "commit": head() 一起改：build 末尾的校验
+        # 要求 functions.json / internals.json 头里的 build.commit 与 identity.commit
+        # 相等，而那个头是 stage 用 head()（补丁后的 sha）写的。改了 json 就会在编完
+        # 25 分钟之后以 "prebuilt functions.json is missing or has no build-data header
+        # for commit …" 退出。json 里那个 commit 不进版本目录，运行期没人读。
+        run: |
+          set -euo pipefail
+          cd upstream
+          python3 - "$BUILD_ID" <<'PY'
+          import pathlib, sys
+
+          want = sys.argv[1]
+          p = pathlib.Path("tools/prebuilt_game.py")
+          s = p.read_text(encoding="utf-8")
+
+          old = '"SUNRISE_GAME_BUILD_ID": head(),'
+          new = '"SUNRISE_GAME_BUILD_ID": os.environ.get("SUNRISE_GAME_BUILD_ID") or head(),'
+          if s.count(old) != 1:
+              raise SystemExit(f"prebuilt_game.py has {s.count(old)}x {old!r}, expected exactly 1")
+          p.write_text(s.replace(old, new, 1), encoding="utf-8")
+          print("build identity wired to SUNRISE_GAME_BUILD_ID =", want)
+          PY
+          # 反过来的断言：identity 那一行必须还是 head()。
+          test "$(grep -c '"commit": head(),' tools/prebuilt_game.py)" = "1" || {
+            echo "::error::prebuilt_game.py's identity commit is no longer head() -- the build-data header check will refuse it"
+            exit 1
+          }
+          grep -n "SUNRISE_GAME_BUILD_ID" tools/prebuilt_game.py
+
+      - name: Build the prebuilt game
+        if: ${{ !inputs.dry_run }}
+        env:
+          SUNRISE_GAME_BUILD_ID: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd upstream
+          start=$(date +%s)
+          python3 tools/prebuilt_game.py build ../prebuilt
+          echo "build took $(( $(date +%s) - start ))s"
+
+      - name: Collect the patched official runtime
+        if: ${{ !inputs.dry_run }}
+        # 只留 libsunrise_official.so —— 这是补丁唯一落地的地方。其余 8 个文件留给
+        # native-build 自己出的那份，不去动它（本机实测两者可以混用）。
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/patched"
+          cp prebuilt/libsunrise_official.so "$GITHUB_WORKSPACE/patched/"
+          echo "PATCHED_DIR=$GITHUB_WORKSPACE/patched" >> "$GITHUB_ENV"
+          PATCHED_SHA=$(sha256sum "$GITHUB_WORKSPACE/patched/libsunrise_official.so" | cut -d' ' -f1)
+          echo "PATCHED_SHA=$PATCHED_SHA" >> "$GITHUB_ENV"
+          echo "patched libsunrise_official.so: $(stat -c %s "$GITHUB_WORKSPACE/patched/libsunrise_official.so") B  sha256=$PATCHED_SHA"
+          # 补丁没进去的话这个文件会和官方那份一样大（654080）。差 24 B 是「四处拒绝
+          # 被删成 Ok(())」的净效果，太小了不能当唯一判据，所以下面还要在 host 里核 build id。
+          grep -c -a "offline" "$GITHUB_WORKSPACE/patched/libsunrise_official.so" >/dev/null || true
+
+      - name: The build carries the identity the official mods name
+        if: ${{ !inputs.dry_run }}
+        # mod 加载的判据是 `identity.build != GAME_BUILD_ID`，而 GAME_BUILD_ID 是编译期
+        # `env!` 进 libsunrise_mod_host.so 的字符串常量。直接在 .so 里找这 40 位十六进制 ——
+        # 这是唯一真正决定「官方那三个 mod 认不认这个本体」的东西。
+        run: |
+          set -euo pipefail
+          echo "build id wanted: $BUILD_ID"
+          count=$(grep -c -a -o "$BUILD_ID" prebuilt/libsunrise_mod_host.so || true)
+          echo "occurrences of the build id in libsunrise_mod_host.so: $count"
+          test "${count:-0}" -ge 1 || {
+            echo "::error::the built host does not carry $BUILD_ID -- the mods would refuse it"
+            exit 1
+          }
+
+      # ────────────────────────── 再用启动器编 mod ──────────────────────────
+
+      # builds / mods 都留空 = 自己算「最新能凑齐的组合」：清单在
+      # sunrise/native-mod-slugs.txt，plan-native-pack.py 反求交集取最新 build。
+      - name: Resolve the build and mod set
+        id: resolve
+        env:
+          IN_BUILDS: ${{ inputs.builds }}
+          IN_MODS: ${{ inputs.mods }}
+        run: |
+          set -euo pipefail
+          builds=$(printf '%s' "${IN_BUILDS//,/ }" | xargs)
+          list=()
+          if [[ -n "$builds" ]]; then read -ra list <<< "$builds"; fi
+
+          if [[ -n "${IN_MODS// /}" ]]; then
+            if ((${#list[@]} == 0)); then
+              echo "::error::给了 mods 就得给 builds —— 版本号只对某个 build 成立"
+              exit 1
+            fi
+            echo "::notice::用指定的组合：${builds} | ${IN_MODS}"
+            echo "builds=$builds" >> "$GITHUB_OUTPUT"
+            echo "mods=$IN_MODS" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          code=0
+          if ((${#list[@]} == 0)); then
+            python3 sunrise/plan-native-pack.py \
+              --slugs-file sunrise/native-mod-slugs.txt || code=$?
+          elif ((${#list[@]} == 1)); then
+            python3 sunrise/plan-native-pack.py --build "${list[0]}" \
+              --slugs-file sunrise/native-mod-slugs.txt || code=$?
+          else
+            echo "::error::mods 留空时只能给一个 build（各 build 上能用的 mod 版本不同）；要一次编多个就把 mods 写全"
+            exit 1
+          fi
+          if [[ $code -eq 2 ]]; then
+            echo "::error::凑不齐：清单里的 mod 没有能同时使用的 build（或该 build 上缺版本）。把 mods 显式写全，或等作者发新版"
+            exit 1
+          elif [[ $code -ne 0 ]]; then
+            echo "::error::plan-native-pack.py 退出码 $code"
+            exit "$code"
+          fi
+
+      # 留空就取最新的 `launcher@X.Y.Z`。刻意查 sunrise-org/sunrise（下面真的去下载的
+      # 那个仓库），不查 sunrise-org/sunrise-launcher：那边是 `vX.Y.Z` 的另一套 tag。
+      - name: Resolve the launcher tag
+        id: launcher
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PINNED: ${{ inputs.launcher_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$PINNED" ]]; then
+            tag="$PINNED"
+            echo "::notice::用指定的启动器：$tag"
+          else
+            tag=$(curl -fsSL --retry 3 \
+                    -H "Authorization: Bearer $GH_TOKEN" \
+                    -H "Accept: application/vnd.github+json" \
+                    "https://api.github.com/repos/sunrise-org/sunrise/releases?per_page=100" \
+                  | jq -r '[.[].tag_name | select(test("^launcher@[0-9]+\\.[0-9]+\\.[0-9]+$"))] | .[]' \
+                  | sort -V | tail -1)
+            if [[ -z "$tag" ]]; then
+              echo "::error::上游 release 里找不到任何 launcher@X.Y.Z 的资产，无法自动取最新"
+              exit 1
+            fi
+            echo "::notice::自动取最新启动器：$tag"
+          fi
+          echo "LAUNCHER_TAG=$tag" >> "$GITHUB_ENV"
+          echo "launcher_tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Unpack the official launcher
+        run: |
+          set -euo pipefail
+          url="https://github.com/sunrise-org/sunrise/releases/download/$LAUNCHER_TAG/sunrise-launcher-linux-x86_64.tar.gz"
+          echo "下载 $url"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/launcher.tar.gz" "$url"
+          mkdir -p "$RUNNER_TEMP/lx"
+          tar -xzf "$RUNNER_TEMP/launcher.tar.gz" -C "$RUNNER_TEMP/lx"
+          found=$(find "$RUNNER_TEMP/lx" -name 'sunrise-launcher' -type f | head -1)
+          chmod +x "$found"
+          echo "LAUNCHER_TGZ=$RUNNER_TEMP/launcher.tar.gz" >> "$GITHUB_ENV"
+          echo "LAUNCHER=$found" >> "$GITHUB_ENV"
+          ldd "$found" | grep 'not found' || true
+          # 二进制 stripped，版本串不在 strings 里，只有 --version 问得出来。写进
+          # BUILD-INFO.txt，否则包发出去以后没人能说出它是拿哪个启动器装的。
+          launcher_version=$("$found" --version)
+          echo "$launcher_version"
+          echo "LAUNCHER_VERSION=$launcher_version" >> "$GITHUB_ENV"
+
+      # 只有 game_files=real 才需要 Minecraft：1.2 GB，缓存命中能省掉几分钟。
+      - name: Cache the Minecraft install
+        if: ${{ !inputs.dry_run && inputs.game_files == 'real' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.minecraft
+          key: minecraft-${{ inputs.minecraft }}-v1
+
+      - name: Fetch Minecraft ${{ inputs.minecraft }} from Mojang
+        if: ${{ !inputs.dry_run && inputs.game_files == 'real' }}
+        run: |
+          set -euo pipefail
+          python3 sunrise/fetch-minecraft.py --version "${{ inputs.minecraft }}" --root "$HOME/.minecraft"
+
+      - name: Fetch the mod sources at the pinned versions
+        if: ${{ !inputs.dry_run }}
+        env:
+          MODS: ${{ steps.resolve.outputs.mods }}
+          BUILDS: ${{ steps.resolve.outputs.builds }}
+        run: |
+          set -euo pipefail
+          read -ra specs <<< "$(printf '%s' "$MODS" | tr ',' ' ')"
+          python3 sunrise/fetch-sunrise-mods.py \
+            --out "$RUNNER_TEMP/mods-src" \
+            --manifest "$RUNNER_TEMP/mods-manifest.json" \
+            --builds "$BUILDS" \
+            "${specs[@]}"
+          ls -1 "$RUNNER_TEMP/mods-src"
+
+      - name: Compile the native mods, swap in the patched runtime, pack
+        if: ${{ !inputs.dry_run }}
+        timeout-minutes: 90
+        env:
+          BUILDS: ${{ steps.resolve.outputs.builds }}
+          MC: ${{ inputs.minecraft }}
+          GAME_FILES: ${{ inputs.game_files }}
+        run: |
+          set -uo pipefail
+          VERSIONS="$HOME/.local/share/sunrise/launcher/versions"
+          mkdir -p package "$VERSIONS"
+          failed=()
+
+          # native-build 判断「已 prepared」只看版本目录里那个 26 字节的标记文件，
+          # 判定内容就是 output_version。版本号从这一版自己的 sunrise-prepare --check
+          # 里问出来 —— 每版都不同，不能硬编码。必须精确匹配 "made by output version"，
+          # 否则会先抓到 "prepared for Minecraft unknown, this build needs 26.3" 里的 26。
+          ask_output_version() {
+            local tag=$1 res=$2
+            "$VERSIONS/$tag/sunrise-prepare" --check --root "$VERSIONS/$tag" --output "$res" 2>&1 \
+              | sed -n 's/.*made by output version [0-9][0-9]*, this build needs \([0-9][0-9]*\).*/\1/p' \
+              | head -1
+          }
+
+          mark_prepared() {
+            local tag=$1 res need
+            res="$VERSIONS/$tag/.local/sunrise-client/$MC"
+            mkdir -p "$res"
+            # 只有标记文件时 --check 只说 "is not prepared"，不报版本号；补一份只带
+            # minecraft 的空清单才会说 "this build needs N"。不写 schema：那个值会
+            # 随 prepare 改版，写死反而变成新的过期源。
+            printf '{"minecraft":"%s"}\n' "$MC" > "$res/sunrise-resources.json"
+            printf '{"output_version":0}\n' > "$res/sunrise-prepare.json"
+            need=$(ask_output_version "$tag" "$res")
+            if [[ -z "$need" ]]; then
+              echo "::error::问不出 $tag 需要的 output_version"
+              "$VERSIONS/$tag/sunrise-prepare" --check --root "$VERSIONS/$tag" --output "$res" 2>&1 | head -8
+              return 1
+            fi
+            printf '{"output_version":%s}\n' "$need" > "$res/sunrise-prepare.json"
+            echo "prepared 标记：output_version=$need（未下载游戏文件）"
+          }
+
+          mapfile -t list < <(printf '%s' "${BUILDS//,/ }" | xargs -n1 2>/dev/null)
+          if ((${#list[@]} == 0)); then
+            echo "::error::没有 build 可编（Resolve 那步没给出 builds）"; exit 1
+          fi
+          echo "要编 ${#list[@]} 个 build：${list[*]}"
+          for tag in "${list[@]}"; do
+            echo "════════ $tag ════════"
+            if ! "$LAUNCHER" install "$tag" --json; then
+              echo "::error::install 失败：$tag"; failed+=("$tag"); continue
+            fi
+            if [[ "$GAME_FILES" = real ]]; then
+              if ! "$LAUNCHER" prepare --version "$tag" --minecraft "$HOME/.minecraft" --json; then
+                echo "::error::prepare 失败：$tag"; failed+=("$tag"); continue
+              fi
+            elif ! mark_prepared "$tag"; then
+              echo "::error::写不了 prepared 标记：$tag"; failed+=("$tag"); continue
+            fi
+            if ! "$LAUNCHER" switch "$tag" --json; then
+              echo "::error::switch 失败：$tag"; failed+=("$tag"); continue
+            fi
+            "$LAUNCHER" rust install
+            "$LAUNCHER" rust status || true
+
+            before=$(ls -1 "$VERSIONS" | sort)
+            if ! "$LAUNCHER" native-build "$RUNNER_TEMP/mods-src" \
+                   --version "$tag" --trust-native-code --json; then
+              echo "::error::native-build 失败：$tag（mod 的 mixin 目标可能不在这个 build 里）"
+              ndir="$HOME/.local/share/sunrise/launcher/native"
+              if [[ -f "$ndir/build.log" ]]; then
+                echo "──── $ndir/build.log（$(wc -l < "$ndir/build.log") 行，尾 400）────"
+                tail -400 "$ndir/build.log"
+              else
+                echo "::warning::没找到 $ndir/build.log"
+              fi
+              echo "──── $ndir 里有什么 ────"
+              ls -la "$ndir" || true
+              echo "──── 工具写下的记录 ────"
+              while IFS= read -r f; do
+                echo "  ${f#"$ndir"/}"
+                sed 's/^/    /' "$f"
+              done < <(find "$ndir" -name '*.identity.json' 2>/dev/null | sort)
+              echo "──── 编译出来的库 ────"
+              find "$ndir" -path '*prebuilt-build*' -name '*.so' -printf '%10s %P\n' 2>/dev/null | sort -k2
+              mkdir -p "$GITHUB_WORKSPACE/native-logs-$tag"
+              cp -a "$ndir/." "$GITHUB_WORKSPACE/native-logs-$tag/" 2>/dev/null || true
+              failed+=("$tag"); continue
+            fi
+            after=$(ls -1 "$VERSIONS" | sort)
+
+            native=$(comm -13 <(echo "$before") <(echo "$after") | grep '^native-' | head -1 || true)
+            if [[ -z "$native" ]]; then
+              # 同名产物已存在时目录不会"新增"，按 base 短码兜底。
+              short=${tag##*-}
+              native=$(ls -1d "$VERSIONS"/native-"$short"-* 2>/dev/null | head -1 || true)
+              [[ -n "$native" ]] && native=$(basename "$native")
+            fi
+            if [[ -z "$native" ]]; then
+              echo "::error::$tag 编完了但找不到 native-* 产物目录"; failed+=("$tag"); continue
+            fi
+            echo "产物：$native"
+
+            # ── 换补丁版运行时 ──
+            # 只覆盖 libsunrise_official.so。这个文件不在 native-mods.json 的 libraries
+            # 里（那里只有 4 个 mod 库），所以 make-native-pack.sh 的 sha256 对账不受影响。
+            echo "换上补丁版运行时："
+            echo "  之前 $(stat -c %s "$VERSIONS/$native/libsunrise_official.so") B"
+            cp "$PATCHED_DIR/libsunrise_official.so" "$VERSIONS/$native/libsunrise_official.so"
+            chmod 755 "$VERSIONS/$native/libsunrise_official.so"
+            echo "  之后 $(stat -c %s "$VERSIONS/$native/libsunrise_official.so") B"
+            got=$(sha256sum "$VERSIONS/$native/libsunrise_official.so" | cut -d' ' -f1)
+            if [[ "$got" != "$PATCHED_SHA" ]]; then
+              echo "::error::覆盖后 sha256 不是补丁链那个（$got != $PATCHED_SHA）"; failed+=("$tag"); continue
+            fi
+            # 补丁原文放进版本目录，跟着包一起发 —— 使用者能自己看改了什么。
+            cp "$PATCH" "$VERSIONS/$native/OFFLINE-PATCH.diff"
+
+            # 冒烟：换了以后壳还要能在同目录 dlopen 到全部库。只证明装配没错，不开窗口。
+            if ! ( cd "$VERSIONS/$native" && LD_LIBRARY_PATH=. ./sunrise-client --help >/dev/null 2>&1 ); then
+              echo "::error::换过运行时之后 sunrise-client --help 起不来（ABI 不兼容？）"
+              ( cd "$VERSIONS/$native" && LD_LIBRARY_PATH=. ldd ./sunrise-client || true )
+              failed+=("$tag"); continue
+            fi
+            echo "  壳能 dlopen，补丁勾上了"
+
+            # 默认 MAX_GLIBC=2.35：任何一个 .so 超过就红（含刚换上的 official.so）。
+            if ! PATCHED_REF="$BUILD_ID" bash sunrise/make-native-pack.sh "$VERSIONS/$native" "$LAUNCHER_TGZ" package; then
+              echo "::error::打包失败：$tag"; failed+=("$tag"); continue
+            fi
+          done
+
+          echo
+          echo "=== 产物 ==="; ls -lh package/ || true
+          if ((${#failed[@]})); then
+            echo "::error::以下 build 没成功：${failed[*]}"
+            exit 1
+          fi
+
+      - name: Check what the packages contain
+        if: ${{ !inputs.dry_run && always() }}
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+          assets=(package/*.tar.gz)
+          if ((${#assets[@]} == 0)); then echo "没有产物可查"; exit 0; fi
+          for a in "${assets[@]}"; do
+            echo "── $(basename "$a")  $(du -h "$a" | cut -f1)"
+            listing=$(tar -tzf "$a")
+            # 必须用 here-string，不能用 `echo | grep -q`：pipefail 下 grep -q 一命中就关
+            # 管道，echo 收到 SIGPIPE，整条管道返回 141，明明有也会判成没有。
+            grep -qE '^\./data/versions/[^/]+/\.installed$' <<< "$listing" \
+              && echo "   .installed 在" || echo "::error::缺 .installed"
+            grep -qE '^\./data/versions/[^/]+/native-mods\.json$' <<< "$listing" \
+              && echo "   native-mods.json 在" || echo "::error::缺 native-mods.json"
+            grep -qE '^\./PLAY-OFFLINE\.sh$' <<< "$listing" \
+              && echo "   PLAY-OFFLINE.sh 在" || echo "::error::缺 PLAY-OFFLINE.sh"
+            # 补丁的判据放在包上：diff 在，且包内 official.so 的 sha 就是补丁链那个。
+            grep -qE '^\./data/versions/native-[^/]+/OFFLINE-PATCH\.diff$' <<< "$listing" \
+              && echo "   OFFLINE-PATCH.diff 在" || echo "::error::缺 OFFLINE-PATCH.diff"
+            # 必须解开再算 sha，不能用 `tar -xzO <成员>`：包里还有一份以 base 命名的
+            # 目录，是 native 目录的硬链接副本（cp -al），tar 把后出现的那份存成硬链接
+            # 条目，-O 移不到 stdout —— 实测取出来是 0 字节（空内容的 sha 是 e3b0c442…），
+            # 于是明明打对了也报错。解开顺便证明这个包本身能正常落地。
+            tmpd="$RUNNER_TEMP/unpacked-check"
+            rm -rf "$tmpd"; mkdir -p "$tmpd"
+            tar -xzf "$a" -C "$tmpd"
+            of=$(find "$tmpd/data/versions" -maxdepth 2 -path '*/native-*/libsunrise_official.so' \
+                   -name 'libsunrise_official.so' 2>/dev/null | head -1 || true)
+            if [[ -z "$of" ]]; then
+              echo "::error::包里找不到 native 版本目录下的 libsunrise_official.so"
+            else
+              inzip=$(sha256sum "$of" | cut -d' ' -f1)
+              if [[ "$inzip" = "$PATCHED_SHA" ]]; then
+                echo "   包里的 libsunrise_official.so 是补丁版（$(stat -c %s "$of") B）"
+              else
+                echo "::error::包里的 official.so sha256=$inzip，期望 $PATCHED_SHA"
+              fi
+            fi
+            rm -rf "$tmpd"
+            if grep -q 'sunrise-data\.bin' <<< "$listing"; then
+              echo "::warning::包里带上了 sunrise-data.bin（运行时缓存，不该进包）"
+            fi
+            tar -xzOf "$a" ./BUILD-INFO.txt 2>/dev/null | head -20 | sed 's/^/   /' || true
+          done
+
+      - name: Publish to the rolling release
+        if: ${{ !inputs.dry_run && inputs.publish && success() }}
+        run: |
+          set -euo pipefail
+          TAG=sunrise-native
+          NAME="Sunrise native mod pack (Linux x86_64)"
+          NOTE="Compiled in GitHub Actions (ubuntu-22.04, glibc 2.35) by the official launcher's own native-build. The client runtime carries offline-account.patch (upstream ${BUILD_ID}), so single player, LAN hosting and offline-mode servers work without the launcher's single-player-only flag. Game files are not included: run ./run-offline.sh prepare once to build them from your own Minecraft."
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$NAME" --notes "$NOTE" --latest=false --prerelease
+          fi
+          # 附件名带时间戳，--clobber 只覆盖同名文件，不先清就会一次堆一个包。
+          # 这个 Release 的语义是「最新一版」，所以旧的直接删掉。
+          gh release view "$TAG" --json assets -q '.assets[].name' | while read -r old; do
+            [[ -n "$old" ]] || continue
+            echo "删掉旧附件：$old"
+            gh release delete-asset "$TAG" "$old" --yes
+          done
+          shopt -s nullglob
+          for a in package/*.tar.gz; do
+            gh release upload "$TAG" "$a" --clobber
+          done
+          gh release edit "$TAG" --notes "$NOTE" --title "$NAME"
+
+      - name: Keep the packages as a run artifact
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunrise-native-offline-packs
+          path: package/
+          retention-days: 7
+          if-no-files-found: warn
+
+      # 编译失败时日志比日志文件本身更重要：CLI 只有一句 couldn't be verified。
+      - name: Upload the native build logs if something failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-build-logs
+          path: |
+            native-build-*.log
+            native-logs-*/
+          retention-days: 7
+          if-no-files-found: ignore

@@ -23,6 +23,10 @@
 #   MODS_LABEL  包内 BUILD-INFO.txt / PLAY-OFFLINE.txt 里的 mod 短标签（默认从 native-mods.json 拼）
 #   MODS_BRIEF  附件名里的 mod 摘要，默认按 manifest 的 mod 数写成 `Nmods`（逐个拼名会让附件名过百字符）
 #   STAMP       附件名里的时间戳（默认北京时间）
+#   PATCHED_REF 非空 = 这个包里的运行时换过（值是上游 commit）。脚本不替换文件 ——
+#               调用方负责把补丁版的 libsunrise_official.so 和 OFFLINE-PATCH.diff 放进
+#               版本目录；这里只负责如实写进 BUILD-INFO.txt / PLAY-OFFLINE.txt，并且
+#               在 diff 缺失时拒绝出包。不传时行为和原来完全一致。
 #   KEEP_WORK=1 保留临时目录
 set -euo pipefail
 
@@ -32,6 +36,7 @@ OUT=${3:-package}
 
 MAX_GLIBC=${MAX_GLIBC:-2.35}
 STAMP=${STAMP:-$(TZ=CST-8 date +%Y-%m-%d-%H%M)}
+PATCHED_REF=${PATCHED_REF:-}
 
 [[ -d "$NATIVE_DIR" ]] || { echo "错误：找不到 $NATIVE_DIR" >&2; exit 1; }
 [[ -f "$LAUNCHER_TGZ" ]] || { echo "错误：找不到 $LAUNCHER_TGZ" >&2; exit 1; }
@@ -42,6 +47,16 @@ MANIFEST=$NATIVE_DIR/native-mods.json
 [[ -x "$NATIVE_DIR/sunrise-client" ]] || { echo "错误：$NATIVE_DIR 里没有可执行的 sunrise-client" >&2; exit 1; }
 
 echo "==> 校验 $TAG"
+
+# 0) 说要发补丁包，就得真有补丁的痕迹。少了 diff 说明调用方只换了文件没留证据，
+#    那这个包和普通 native pack 在纸面上没有任何区别，不该发。
+if [[ -n "$PATCHED_REF" ]]; then
+  [[ -f "$NATIVE_DIR/OFFLINE-PATCH.diff" ]] || {
+    echo "错误：PATCHED_REF=$PATCHED_REF，但 $NATIVE_DIR 里没有 OFFLINE-PATCH.diff" >&2
+    exit 1
+  }
+  echo "    运行时已打补丁（上游 $PATCHED_REF）"
+fi
 
 # 1) sha256 与 manifest 对账
 python3 - "$NATIVE_DIR" <<'PY'
@@ -326,9 +341,9 @@ ln -sf play-offline.sh "$ROOT/PLAY-OFFLINE.sh"
 install -m 755 "$(dirname "${BASH_SOURCE[0]}")/offline-wrapper.sh" "$ROOT/offline-wrapper.sh"
 
 echo "==> 写 BUILD-INFO"
-python3 - "$MANIFEST" "$ROOT/BUILD-INFO.txt" "$TAG" "$BASE" "$MODS_LABEL" "${LAUNCHER_VERSION:-}" <<'PY'
+python3 - "$MANIFEST" "$ROOT/BUILD-INFO.txt" "$TAG" "$BASE" "$MODS_LABEL" "${LAUNCHER_VERSION:-}" "$PATCHED_REF" <<'PY'
 import json, sys, datetime
-manifest, out, tag, base, label, launcher = sys.argv[1:7]
+manifest, out, tag, base, label, launcher, patched = sys.argv[1:8]
 d = json.load(open(manifest))
 lines = [
     "Sunrise native mod pack (Linux x86_64)",
@@ -341,10 +356,22 @@ lines = [
     f"Mixins:     {d.get('horizon_mixins')}",
     f"Rust:       {d.get('rust')}   profile: {d.get('profile')}   route: {d.get('route')}",
     "",
-    "Compiled in GitHub Actions (ubuntu-22.04) by the official launcher's own",
-    "native-build; nothing here is patched. Libraries:",
-    "",
 ]
+if patched:
+    lines += [
+        "Compiled in GitHub Actions (ubuntu-22.04) by the official launcher's own",
+        f"native-build. The client runtime is patched on top of upstream {patched}:",
+        "four network refusals in sunrise-client are removed, so single player, LAN",
+        "hosting and offline-mode servers work without the launcher's flag.",
+        "The change itself is OFFLINE-PATCH.diff, next to this file.",
+        "", "Libraries:", "",
+    ]
+else:
+    lines += [
+        "Compiled in GitHub Actions (ubuntu-22.04) by the official launcher's own",
+        "native-build; nothing here is patched.",
+        "", "Libraries:", "",
+    ]
 for lib in d.get("libraries", []):
     lines.append(f"  {lib.get('kind','?'):6} {lib.get('mod','?'):16} {lib['file']}")
     lines.append(f"        {lib.get('identity')}")
@@ -385,6 +412,14 @@ lines += [
 open(out, "w").write("\n".join(lines))
 PY
 
+# 这一行不能用 ${PATCHED_REF:+A}${PATCHED_REF:-B} 那种写法：:- 在变量非空时也返回变量本身，
+# 结果是 "patched (...) ba1f24e…" 两段拼在一起（真实踩过）。先算好一句。
+if [[ -n "$PATCHED_REF" ]]; then
+  RUNTIME_LINE="patched (offline-account.patch on $PATCHED_REF)"
+else
+  RUNTIME_LINE="official, unpatched"
+fi
+
 cat > "$ROOT/PLAY-OFFLINE.txt" <<EOF
 Sunrise native mod pack (Linux x86_64)
 ======================================
@@ -393,6 +428,7 @@ Version:  ${TAG}
 Base:     ${BASE}
 Launcher: ${LAUNCHER_VERSION:-unknown}
 Mods:     ${MODS_LABEL}
+Runtime:  ${RUNTIME_LINE}
 
 First run, once:   ./run-offline.sh prepare
                    needs Minecraft 26.3 of your own, plus about 250 MB taken
