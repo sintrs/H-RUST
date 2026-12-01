@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '要备份的启动器 tag（上游 release tag，如 launcher@1.3.9）'
+        description: '要备份的启动器 tag（上游 release tag，如 launcher@1.4.0）'
         type: string
-        default: 'launcher@1.3.9'
+        default: 'launcher@1.4.0'
 
 concurrency:
   group: cache-launcher

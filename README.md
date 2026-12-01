@@ -43,7 +43,8 @@ Horizon 那三条 workflow 都读上游 nightly，与 `state/*.json` 比对，�
 | `native-mod.yml` | `native-mod` | `horizon-linux-x86_64-native-offline-<日期>-<时分>.tar.gz` — 启动器 + 带小地图的版本目录，解压即玩，约 130 MB |
 | `release-sunrise-offline.yml` | `sunrise-offline` | `sunrise-linux-x86_64-offline-<日期>-<时分>.tar.gz` — Sunrise 启动器 + 官方本体，不编译不补丁 |
 | `release-sunrise-native-pack.yml` | `sunrise-native` | `<build>-<N>mods-<日期>-<时分>.tar.gz` — 编好的 native mod 版本，约 130 MB |
-| `watch-sunrise-native.yml` | （不发版） | 每天北京时间 11:17 看一眼：四个 mod 能在同一个 build 上凑齐、且 Release 里还没有，就触发上一条；凑不齐就安静退出 |
+| `watch-sunrise-native.yml` | （不发版） | 每天北京时间 11:17 看一眼：清单里的 mod 能在同一个 build 上凑齐、且 Release 里还没有，就触发上一条；凑不齐就安静退出 |
+| `cache-launcher.yml` | `launcher-cache` | 把上游某个 `launcher@X.Y.Z` 的附件原样搬一份留底，防上游整仓消失（31 MB，可选） |
 
 game 的附件名就是上游那个版本，比如 `horizon-linux-x86_64-nightly-2026-11-20-0a875da.tar.gz`；
 offline 的带构建时刻（北京时间），比如 `horizon-linux-x86_64-offline-2026-11-21-1643.tar.gz`。
@@ -126,11 +127,14 @@ runner 上还要 ALSA 与 libudev 的 `-dev` 头文件（编 wgpu/winits 用）�
 - **runner 必须 `ubuntu-22.04`**。launcher 二进制最高要 `GLIBC_2.35`，22.04 正好是。24.04 是
   2.39，`frontier` 里的 `atan2f` 会被绑到 `GLIBC_2.43`，包拿到老发行版上直接起不来。
   `make-native-pack.sh` 把 2.35 做成闸门，超了不发包。
-- **`launcher_tag` 现在钉在 `launcher@1.3.9`**（留空仍 = 取最新，只是默认值不是空的）。原因是
-  1.3.10 的产物校验会拒掉「所有 mod 都只依赖 SDK 自带 API」的组合：同一套 build + mod，1.3.10
-  报 `invalid native SDK output`，1.3.9 正常出包。含 wayfarer 的组合在 1.3.10 下反而能过，因为它
-  依赖 `serde`/`serde_json`/`log`，会多编出一个 `libsunrise_registry_shared.so`，正好把校验补齐 ——
-  去掉 wayfarer 之后就没有这个库了，所以必须降版本。上游修掉这条之前不要取消钉版本。
+- **`launcher_tag` 默认 `launcher@1.4.0`**（留空仍 = 取最新，只是默认值钉一份已知能用的）。
+  这中间有过一段必须降版本的历史，留着备查：1.3.10 和 1.3.11 的产物校验会拒掉「所有 mod 都只依赖
+  SDK 自带 API」的组合 —— 同一套 build + mod，报 `invalid native SDK output`，1.3.9 正常出包。
+  含 wayfarer 的组合在 1.3.10 下反而能过，因为它依赖 `serde`/`serde_json`/`log`，会多编出一个
+  `libsunrise_registry_shared.so`，正好把校验补齐。**1.4.0 的 #710 修掉了**：`verify_outputs` 对
+  未盖章的动态库多了一条合法来源 —— 去 `prebuilt-package/deps` 找同名文件，与 SDK runtime slice
+  逐字节相同就用 slice 那份；失败时还会打印 `The build tool reported a library from an unexpected
+  place: <name> in <dir>` 归因。所以现在不需要降版本，纯 SDK 组合也能出包。
   另外，留空时查的是 `sunrise-org/sunrise` 的 `launcher@X.Y.Z`（真去下载的那个仓库），不查
   `sunrise-org/sunrise-launcher` 的 `vX.Y.Z` —— 两套 tag、两个仓库、同步有先后，混着传会拼出
   404 的 URL。实际用到的版本写在包内 `BUILD-INFO.txt` 的 `Launcher:` 行里。
