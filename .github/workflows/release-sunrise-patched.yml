@@ -1,0 +1,176 @@
+# 自己编本体 + 打 offline-account.patch，产出可以直接替换进离线包的二进制。
+#
+# 为什么现在才可能有这条链：探针（probe-game-build.yml，run 46588242415）证明公开源码
+# 能在 GitHub 托管 runner 上编出 sunrise-official，14 分钟，最高 GLIBC 2.35。
+#
+# 产出是 5 个二进制，平铺在一个 tar.gz 里（不套壳目录），解开直接覆盖到
+# <离线包>/data/versions/<tag>/ 下的同名文件即可 —— 那个目录里本来就躺着官方的这一套。
+#
+#   sunrise-client        ← 由 sunrise-official 改名而来（上游 game-build.yml 同款做法）
+#   sunrise-ctl
+#   sunrise-prepare
+#   sunrise-server
+#   sunrise-port-pack
+#
+# 先过一道闸：`cargo tree -p sunrise-official -i sunrise-client`。补丁改的是
+# crates/sunrise-client，本体是 crates/sunrise-official，两者靠 sunrise-game 的 feature
+# 连起来。要是这棵树里没有它，补丁永远进不了产物 —— 那就在编译前就失败，别浪费 15 分钟。
+name: Build patched game binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '上游分支、tag 或 commit'
+        type: string
+        default: 'main'
+      publish:
+        description: '发到滚动 Release sunrise-patched（旧附件会被替换）'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: h-rust-patched-binaries
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: sunrise-org/sunrise
+  PATCH: sunrise/offline-account.patch
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch upstream and apply the patch
+        env:
+          REF: ${{ inputs.ref || 'main' }}
+        run: |
+          set -euo pipefail
+          echo "ref=$REF" >> "$GITHUB_ENV"
+          curl -fsSL --retry 3 -o upstream.tar.gz \
+            "https://codeload.github.com/${UPSTREAM_REPO}/tar.gz/${REF}"
+          mkdir -p src
+          tar -xzf upstream.tar.gz -C src --strip-components=1 --no-same-owner --touch
+          cd src
+          if ! git apply --check "../$PATCH"; then
+            echo "::error::the patch no longer applies to upstream -- rebase $PATCH"
+            exit 1
+          fi
+          git apply "../$PATCH"
+          # 补丁贴上没有，用标记数说话：四处 OFFLINE-PATCH，一个不多一个不少。
+          marks=$(grep -c "OFFLINE-PATCH" \
+            crates/sunrise-client/src/game/interface/developer_launch.rs \
+            crates/sunrise-client/src/game/world/integrated.rs | awk -F: '{s+=$2} END {print s}')
+          echo "OFFLINE-PATCH markers: $marks"
+          test "$marks" = "4" || { echo "::error::expected 4 OFFLINE-PATCH markers, got $marks"; exit 1; }
+
+      - name: Rust toolchain (upstream's pin, not stable)
+        run: |
+          set -euo pipefail
+          version=$(tr -d '[:space:]' < src/tools/ci/rust-version)
+          echo "upstream pins rust $version"
+          curl -fsSL --retry 3 https://sh.rustup.rs -o rustup.sh
+          sh rustup.sh -y --profile minimal --default-toolchain none
+          . "$HOME/.cargo/env"
+          rustup toolchain install "$version" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
+
+      - name: ALSA and udev headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libudev-dev
+
+      - name: Does the game even contain the patched crate
+        # 这是整条链的前提：没有这一条，编出来的二进制和官方的没有区别。
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd src
+          if ! cargo tree -p sunrise-official -i sunrise-client --edges normal; then
+            echo "::error::sunrise-official does not pull in sunrise-client -- the patch cannot reach the binary"
+            exit 1
+          fi
+
+      - name: Build the patched programs
+        run: |
+          set -euo pipefail
+          . "$HOME/.cargo/env"
+          cd src
+          start=$(date +%s)
+          cargo build --release --locked \
+            -p sunrise-official --bin sunrise-official \
+            -p sunrise-client-lib --bin sunrise-ctl \
+            -p sunrise-prepare --bin sunrise-prepare \
+            -p sunrise-server --bin sunrise-server \
+            -p sunrise-port-pack --bin sunrise-port-pack
+          echo "build took $(( $(date +%s) - start ))s"
+
+      - name: Collect, rename and strip
+        run: |
+          set -euo pipefail
+          cd src
+          mkdir -p ../dist
+          install -m 755 target/release/sunrise-official    ../dist/sunrise-client
+          install -m 755 target/release/sunrise-ctl         ../dist/sunrise-ctl
+          install -m 755 target/release/sunrise-prepare     ../dist/sunrise-prepare
+          install -m 755 target/release/sunrise-server      ../dist/sunrise-server
+          install -m 755 target/release/sunrise-port-pack   ../dist/sunrise-port-pack
+          cd ../dist
+          strip --strip-unneeded sunrise-client sunrise-ctl sunrise-prepare sunrise-server sunrise-port-pack
+          ls -l
+          {
+            echo "### patched binaries"
+            echo ""
+            echo "- upstream: \`${UPSTREAM_REPO}@${ref}\`"
+            echo "- rust: $(rustc --version)"
+            echo "- sunrise-client: $(stat -c %s sunrise-client) bytes"
+            echo "- glibc symbol max: $(objdump -T sunrise-client | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          stamp=$(TZ=CST-8 date +%Y%m%d-%H%M)
+          short=$(git rev-parse --short HEAD)
+          name="sunrise-patched-${short}-${stamp}.tar.gz"
+          cp ../sunrise/offline-account.patch dist/OFFLINE-PATCH.diff
+          # -C dist . 不套壳目录：解开就是五个二进制 + 那份 patch。
+          tar -czf "$name" -C dist --sort=name .
+          echo "ASSET=$name" >> "$GITHUB_ENV"
+          ls -l "$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patched-binaries-${{ github.run_number }}
+          # 不能用 ${{ env.ASSET }}：GITHUB_ENV 写进去的值不参与 ${{ }} 求值。
+          path: sunrise-patched-*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish to the rolling release
+        if: inputs.publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag=sunrise-patched
+          notes=$(printf '%s\n' \
+            '自己编的 Sunrise 本体，打了 `offline-account.patch`。' \
+            '' \
+            '解开覆盖到离线包的 `data/versions/<tag>/` 下，文件名与官方那一套一致。')
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --notes "$notes"
+          else
+            gh release create "$tag" --title 'Sunrise patched binaries (unpack and drop in)' --notes "$notes"
+          fi
+          gh release upload "$tag" "$ASSET" --clobber
+          # 每 Release 恒一个包：发新的就把旧的删掉。
+          gh release view "$tag" --json assets -q '.assets[].name' | while read -r name; do
+            [ "$name" = "$ASSET" ] || gh release delete-asset "$tag" "$name" -y >/dev/null 2>&1 || true
+          done
