@@ -127,15 +127,16 @@ runner 上还要 ALSA 与 libudev 的 `-dev` 头文件（编 wgpu/winits 用）�
 - **runner 必须 `ubuntu-22.04`**。launcher 二进制最高要 `GLIBC_2.35`，22.04 正好是。24.04 是
   2.39，`frontier` 里的 `atan2f` 会被绑到 `GLIBC_2.43`，包拿到老发行版上直接起不来。
   `make-native-pack.sh` 把 2.35 做成闸门，超了不发包。
-- **`launcher_tag` 默认 `launcher@1.4.0`**（留空仍 = 取最新，只是默认值钉一份已知能用的）。
-  这中间有过一段必须降版本的历史，留着备查：1.3.10 和 1.3.11 的产物校验会拒掉「所有 mod 都只依赖
-  SDK 自带 API」的组合 —— 同一套 build + mod，报 `invalid native SDK output`，1.3.9 正常出包。
-  含 wayfarer 的组合在 1.3.10 下反而能过，因为它依赖 `serde`/`serde_json`/`log`，会多编出一个
-  `libsunrise_registry_shared.so`，正好把校验补齐。**1.4.0 的 #710 修掉了**：`verify_outputs` 对
-  未盖章的动态库多了一条合法来源 —— 去 `prebuilt-package/deps` 找同名文件，与 SDK runtime slice
-  逐字节相同就用 slice 那份；失败时还会打印 `The build tool reported a library from an unexpected
-  place: <name> in <dir>` 归因。所以现在不需要降版本，纯 SDK 组合也能出包。
-  另外，留空时查的是 `sunrise-org/sunrise` 的 `launcher@X.Y.Z`（真去下载的那个仓库），不查
+- **`launcher_tag` 默认 `launcher@1.3.9`**（留空仍 = 取最新，只是默认值钉一份已知能用的）。
+  三个比它新的版本各自卡在不一样的地方，都实跑过，换之前先看这里：
+  - **1.3.10 / 1.3.11**：产物校验会拒掉「所有 mod 都只依赖 SDK 自带 API」的组合 —— 同一套
+    build + mod，报 `invalid native SDK output`，1.3.9 正常出包。含 wayfarer 的组合在 1.3.10 下
+    反而能过，因为它依赖 `serde`/`serde_json`/`log`，会多编出一个 `libsunrise_registry_shared.so`，
+    正好把校验补齐；去掉 wayfarer 之后就没有这个库了。
+  - **1.4.0**：#710 把上面那条校验修了（未盖章的动态库多一条合法来源 —— `prebuilt-package/deps`
+    里那份与 SDK runtime slice 逐字节相同就用 slice 那份），实测确实能出包，133 MB。但它的
+    prepare 阶段要求登录账号，桌面启动器一进准备就弹登录 —— 离线自用包不能要，所以不换。
+  留空时查的是 `sunrise-org/sunrise` 的 `launcher@X.Y.Z`（真去下载的那个仓库），不查
   `sunrise-org/sunrise-launcher` 的 `vX.Y.Z` —— 两套 tag、两个仓库、同步有先后，混着传会拼出
   404 的 URL。实际用到的版本写在包内 `BUILD-INFO.txt` 的 `Launcher:` 行里。
 - **mod 按 `slug@version` 取，不按 slug**。`mods install <slug>` 拿的是最新 release，而 native mod

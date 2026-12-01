@@ -40,14 +40,16 @@ on:
         type: string
         default: '26.3'
       launcher_tag:
-        # 1.4.0（2026-12-01 发布）。以前钉 1.3.9 是因为 1.3.10/1.3.11 的产物校验会拒掉
-        # 「所有 mod 都只用 SDK 自带 API」的组合（invalid native SDK output）—— 那条判据是
-        # workspace.rs::verify_outputs 里的 `built.libraries.is_empty()`，1.4.0 里它仍然在
-        # （33300 B 的新版，第 421 行附近），所以这一版能不能过要实跑看，别靠读代码下结论。
+        # 钉 1.3.9（2026-12-01 回退）。比它新的三个版本各自卡在不同的地方，都是实跑出来的：
+        #   1.3.10 / 1.3.11 —— 产物校验拒掉「所有 mod 都只用 SDK 自带 API」的组合，
+        #     报 invalid native SDK output；同一套 build+mod 用 1.3.9 能出包。
+        #   1.4.0 —— #710 修了那条校验，确实能出包（133 MB），但 prepare 阶段要登录账号，
+        #     桌面启动器一进准备就弹登录。离线自用包不能要。
+        # 所以维持 1.3.9：目前唯一「既能出包、又不碰账号」的版本。
         # 留空仍然表示「自动取最新」，只是默认值钉一份已知能用的。
         description: '启动器 release tag（native-build 是它的子命令）；留空 = 自动取最新的 launcher@X.Y.Z'
         type: string
-        default: 'launcher@1.4.0'
+        default: 'launcher@1.3.9'
       game_files:
         description: '游戏文件：none = 不下载，只写 prepared 标记（省 1.9 GB）；real = 真下载 Minecraft 并 prepare'
         type: choice
