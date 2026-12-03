@@ -43,6 +43,8 @@ Horizon 那三条 workflow 都读上游 nightly，与 `state/*.json` 比对，�
 | `native-mod.yml` | `native-mod` | `horizon-linux-x86_64-native-offline-<日期>-<时分>.tar.gz` — 启动器 + 带小地图的版本目录，解压即玩，约 130 MB |
 | `release-sunrise-offline.yml` | `sunrise-offline` | `sunrise-linux-x86_64-offline-<日期>-<时分>.tar.gz` — Sunrise 启动器 + 官方本体，不编译不补丁 |
 | `release-sunrise-native-pack.yml` | `sunrise-native` | `<build>-<N>mods-<日期>-<时分>.tar.gz` — 编好的 native mod 版本，约 130 MB |
+| `release-sunrise-native-offline.yml` | `sunrise-native` | 同上版面，但运行时换成本仓库编的补丁版，解压即离线可玩，约 131 MB |
+| `release-sunrise-patched.yml` | `sunrise-patched` | 9 个运行时文件（82.9 MB），不含 mod，覆盖进 `<离线包>/data/versions/<tag>/` |
 | `watch-sunrise-native.yml` | （不发版） | 每天北京时间 11:17 看一眼：清单里的 mod 能在同一个 build 上凑齐、且 Release 里还没有，就触发上一条；凑不齐就安静退出 |
 | `cache-launcher.yml` | `launcher-cache` | 把上游某个 `launcher@X.Y.Z` 的附件原样搬一份留底，防上游整仓消失（31 MB，可选） |
 
@@ -172,6 +174,20 @@ gh workflow run release-sunrise-native-pack.yml \
   -f builds=dev-2026-11-26-ba1f24e \
   -f mods='frontier@1.0.4 supercam@1.0.3 dynamic-fps@0.5.5'
 ```
+
+### `release-sunrise-native-offline.yml` → `sunrise-native`
+
+把上面两条串成一条：先按 `ba1f24e` 编补丁版本体，再让启动器编 native mod，然后**整套覆盖**
+运行时，按 native pack 的版面发同一个 `sunrise-native` tag。约 131 MB，解开 `./PLAY-OFFLINE.sh`
+直接进。三个不显然的地方：
+
+- **只换 `libsunrise_official.so` 不够**。补丁删的四处拒绝分散在三个 crate，其中一部分编进了
+  `libsunrise_mod_host.so`（162 MB）。只换 official.so 时能出帧、`content from 3 mod(s)` 也照常，
+  但带 `--developer-single-player` 仍报 `sunrise.developer_offline.single_player`。**判据是这条
+  不再报错，不是「能起、mod 能加载」**——后者会给出假绿。
+- 补丁版本体必须由 `ba1f24e` + rust 1.99.1 编：native mod 的 identity 严格比对 build 与 rustc，
+  官方那三个 mod 只有这一版。
+- 覆盖进去的 9 个文件与 `native-build` 那份只差构建指纹，ABI 一致，混着用能跑。
 
 `build-sunrise-native-mod.yml` 留着当探针：只收集 `.so` 和 `build.log`，不打包，环境不对的时候
 先跑它比跑正式链省事。
