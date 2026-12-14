@@ -5,12 +5,12 @@ name: Build offline (offline launcher + official game)
 # - 启动器：从同一 nightly 的**上游源码**编译，然后打 offline-port.patch
 # - 产物：滚动 Release `nightly-offline`（每次覆盖附件，名字带北京时间），另留一份 run artifact
 #
-# 2026-12-14：上游 `horizon-rust/horizon` 恢复，重新挂上 cron（每 35 分钟）。
-# 11-25 曾因整个组织 404 停掉，只留手动触发；现在恢复自动，也保留 workflow_dispatch。
-# 试 Sunrise 的那条仍只手动，见 release-sunrise-offline.yml。
+# 2026-12-14：上游恢复后试挂 cron（每 35 分钟），但新源码 7ec3f5b 上
+# tools/ci/offline-port.patch 有 4 个文件 apply 失败；失败不更新 state，每班都会重复失败。
+# 先停掉 cron 只留手动，补丁重做完再恢复。试 Sunrise 的那条仍只手动，见 release-sunrise-offline.yml。
 on:
-  schedule:
-    - cron: '*/35 * * * *'
+  # schedule:
+  #   - cron: '*/35 * * * *'
   workflow_dispatch:
     inputs:
       force:
