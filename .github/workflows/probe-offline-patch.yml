@@ -1,0 +1,70 @@
+name: Probe the offline patch (compile only)
+
+# 只验证 tools/ci/offline-port.patch 在 state/offline.json 钉的源码上能编译。
+# 不下载游戏、不组装包、不发 Release —— 补丁重做时先看编译关，过了再谈恢复自动链。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: h-rust-probe-offline-patch
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Apply patch and compile the launcher
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install launcher build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
+            libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev patchelf
+
+      - name: Read the pinned upstream commit
+        id: pin
+        run: |
+          set -euo pipefail
+          commit=$(jq -r '.nightly.commit' state/offline.json)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "pinned source: $commit"
+
+      - name: Clone the pinned upstream source
+        env:
+          NIGHTLY_COMMIT: ${{ steps.pin.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git init -q src
+          git -C src remote add origin https://github.com/horizon-rust/horizon.git
+          git -C src fetch -q --depth 1 origin "${NIGHTLY_COMMIT}"
+          git -C src checkout -q FETCH_HEAD
+
+      - name: Apply the offline patch
+        run: |
+          set -euo pipefail
+          git -C src apply --stat ../tools/ci/offline-port.patch
+          git -C src apply ../tools/ci/offline-port.patch
+          python3 tools/ci/check-port-invariants.py src
+
+      - name: Build the launcher
+        env:
+          HORIZON_GAME_BUILD_ID: ${{ steps.pin.outputs.commit }}
+        run: |
+          set -euo pipefail
+          bash tools/ci/build-linux.sh src dist launcher
+          test -x dist/horizon-launcher
+          dist/horizon-launcher --version
