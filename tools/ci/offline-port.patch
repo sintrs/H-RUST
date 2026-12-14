@@ -1,18 +1,18 @@
 diff --git a/launcher/Cargo.lock b/launcher/Cargo.lock
-index 53e953c..9ebe26a 100644
+index 346339f..1353b0d 100644
 --- a/launcher/Cargo.lock
 +++ b/launcher/Cargo.lock
-@@ -3100,7 +3100,7 @@ version = "0.1.0"
+@@ -3148,7 +3148,7 @@ version = "0.1.0"
  
  [[package]]
  name = "horizon-launcher"
 -version = "0.2.0"
 +version = "2.4.4"
  dependencies = [
+  "async-channel",
   "base64 0.22.1",
-  "cap-fs-ext",
 diff --git a/launcher/Cargo.toml b/launcher/Cargo.toml
-index 56ebb6c..0b5eecc 100644
+index 6f1d5e0..9d998a2 100644
 --- a/launcher/Cargo.toml
 +++ b/launcher/Cargo.toml
 @@ -1,6 +1,7 @@
@@ -25,10 +25,10 @@ index 56ebb6c..0b5eecc 100644
  license = "LGPL-3.0-or-later"
  description = "Downloads, prepares and starts Horizon builds"
 diff --git a/launcher/src/account.rs b/launcher/src/account.rs
-index b4172bf..5ecb7fe 100644
+index 5f60678..28643e0 100644
 --- a/launcher/src/account.rs
 +++ b/launcher/src/account.rs
-@@ -1744,11 +1744,36 @@ pub struct Accounts {
+@@ -2125,11 +2125,36 @@ pub struct Accounts {
      pub accounts: Vec<Account>,
      /// The UUID of the account the game starts with; none: the first one.
      pub selected: Option<String>,
@@ -70,7 +70,7 @@ index b4172bf..5ecb7fe 100644
  }
  
  /// The secrets an account keeps in `store`, if it still has them there.
-@@ -1789,16 +1814,6 @@ impl Accounts {
+@@ -2170,16 +2195,6 @@ impl Accounts {
              let _ = std::fs::remove_file(&tmp);
              return Err(e.to_string());
          }
@@ -87,7 +87,7 @@ index b4172bf..5ecb7fe 100644
          Ok(())
      }
      /// Saves what a launch renewed (names, skins) into `accounts.json` as it is now, under the
-@@ -1875,15 +1890,78 @@ impl Accounts {
+@@ -2256,15 +2271,78 @@ impl Accounts {
              .any(|a| secrets_in(store, &a.uuid).is_some_and(|s| s.owns))
      }
  
@@ -171,7 +171,7 @@ index b4172bf..5ecb7fe 100644
      /// A renewed profile (its name or skin changed) in place of the old one; who plays stays.
      fn update(&mut self, account: Account) {
          if let Some(a) = self.accounts.iter_mut().find(|a| a.uuid == account.uuid) {
-@@ -2065,10 +2143,18 @@ pub fn launch_for_game(
+@@ -2444,10 +2522,18 @@ pub fn launch_for_game(
      store: &dyn SecretStore,
      accounts: &mut Accounts,
  ) -> Result<Launch, NoOwner> {
@@ -192,7 +192,7 @@ index b4172bf..5ecb7fe 100644
      let owns = accounts
          .selected()
          .and_then(|a| secrets_in(store, &a.uuid))
-@@ -2311,6 +2397,8 @@ pub struct GameSession {
+@@ -2683,6 +2769,8 @@ pub struct GameSession {
      pub file: Option<PathBuf>,
      /// Why the account plays offline this time, if it does.
      pub offline: Option<String>,
@@ -201,29 +201,29 @@ index b4172bf..5ecb7fe 100644
      /// The other accounts' sessions, for splitscreen players (`account_sessions`).
      pub env: Vec<(&'static str, String)>,
  }
-@@ -2330,10 +2418,11 @@ pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
+@@ -2702,10 +2790,11 @@ pub fn session_for_game(game_home: &Path) -> Result<GameSession, NoOwner> {
          &mut accounts,
          pass.session.as_ref().map(|(a, _)| a.uuid.as_str()),
      );
 +    let name = accounts.name_arg().map(str::to_string);
      if let Err(e) = accounts.save_renewed() {
-         eprintln!("Horizon: the accounts are not saved: {e}");
+         log_line(format_args!("Horizon: the accounts are not saved: {e}"));
      }
 -    Ok(session_file(game_home, pass, env))
 +    Ok(session_file(game_home, pass, env, name))
  }
  
  /// [`session_for_game`] for one launch as `who` (`play --account`, a signed-in account): who
-@@ -2361,7 +2450,7 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
+@@ -2733,7 +2822,7 @@ pub fn session_for_game_as(game_home: &Path, who: &str) -> Result<GameSession, S
      if let Err(e) = accounts.save_renewed() {
-         eprintln!("Horizon: the accounts are not saved: {e}");
+         log_line(format_args!("Horizon: the accounts are not saved: {e}"));
      }
 -    Ok(session_file(game_home, pass, env))
 +    Ok(session_file(game_home, pass, env, None))
  }
  
  /// The owner gate as `who`, on `accounts`, which keeps its choice of player.
-@@ -2373,17 +2462,25 @@ fn launch_as(
+@@ -2745,17 +2834,25 @@ fn launch_as(
      who: &str,
  ) -> Result<Launch, String> {
      let chosen = accounts.selected.clone();
@@ -252,10 +252,10 @@ index b4172bf..5ecb7fe 100644
          ..GameSession::default()
      };
 diff --git a/launcher/src/account/tests.rs b/launcher/src/account/tests.rs
-index 14b0d21..507655e 100644
+index 8ca5888..f8a86c0 100644
 --- a/launcher/src/account/tests.rs
 +++ b/launcher/src/account/tests.rs
-@@ -710,7 +710,7 @@ fn the_game_plays_only_as_an_account_that_owns_it() {
+@@ -732,7 +732,7 @@ fn the_game_plays_only_as_an_account_that_owns_it() {
          skin: None,
          cape: None,
      });
@@ -264,7 +264,7 @@ index 14b0d21..507655e 100644
      let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap_err();
      assert!(refused
          .to_string()
-@@ -1171,9 +1171,9 @@ fn play_as_picks_a_signed_in_account() {
+@@ -1213,9 +1213,9 @@ fn play_as_picks_a_signed_in_account() {
          }],
          ..Accounts::default()
      };
@@ -277,10 +277,10 @@ index 14b0d21..507655e 100644
      // An accounts.json written now has nothing but the accounts and who plays.
      assert_eq!(
 diff --git a/launcher/src/backend.rs b/launcher/src/backend.rs
-index 532d18b..bb78bb5 100644
+index 910ba09..4b35b3a 100644
 --- a/launcher/src/backend.rs
 +++ b/launcher/src/backend.rs
-@@ -3730,7 +3730,9 @@ fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
+@@ -4088,7 +4088,9 @@ fn launcher_asset_running_from(appimage: bool) -> Option<&'static str> {
  
  /// Development builds and `HORIZON_LAUNCHER_NO_SELF_UPDATE` never replace themselves.
  pub fn self_update_allowed() -> bool {
@@ -307,7 +307,7 @@ index 49ab979..14dc9b0 100644
          if let Some(e) = session.offline {
              eprintln!("Playing offline: {e}");
 diff --git a/launcher/src/cli.rs b/launcher/src/cli.rs
-index d17c41a..557508e 100644
+index e137a6b..744bc67 100644
 --- a/launcher/src/cli.rs
 +++ b/launcher/src/cli.rs
 @@ -140,8 +140,13 @@ enum AccountCmd {
@@ -325,7 +325,7 @@ index d17c41a..557508e 100644
  }
  
  #[derive(Subcommand)]
-@@ -1997,13 +2002,17 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+@@ -2016,13 +2021,17 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                          "selected": accounts.selected.as_ref() == Some(&a.uuid),
                          "authentication": account::session::status(account::store(), &a.uuid),
                      })).collect::<Vec<_>>(),
@@ -346,7 +346,7 @@ index d17c41a..557508e 100644
                  );
              } else {
                  for a in &accounts.accounts {
-@@ -2020,7 +2029,11 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+@@ -2039,7 +2048,11 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
                      };
                      println!("{mark} {}  {}  {}{why}", a.name, a.uuid, status.label());
                  }
@@ -359,7 +359,7 @@ index d17c41a..557508e 100644
                      println!(
                          "{} {}",
                          account::NoOwner::default(),
-@@ -2103,10 +2116,39 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
+@@ -2122,10 +2135,39 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
              println!("Signed out {}.", a.name);
          }
          AccountCmd::Select { who } => {
@@ -429,7 +429,7 @@ index 3d8f9a9..8b01c8c 100644
          .env_remove("HORIZON_LAUNCHER_EXE");
  }
 diff --git a/launcher/src/developer_play.rs b/launcher/src/developer_play.rs
-index f0f404f..c88a6e6 100644
+index d0b6e05..9063b1b 100644
 --- a/launcher/src/developer_play.rs
 +++ b/launcher/src/developer_play.rs
 @@ -25,11 +25,15 @@ impl Launcher {
@@ -450,10 +450,10 @@ index f0f404f..c88a6e6 100644
                  // Still play, offline, and say why.
                  if let Some(e) = offline {
 diff --git a/launcher/src/frame.rs b/launcher/src/frame.rs
-index f9b2544..70d39d1 100644
+index 4861f0d..a863e6c 100644
 --- a/launcher/src/frame.rs
 +++ b/launcher/src/frame.rs
-@@ -1011,9 +1011,8 @@ impl Launcher {
+@@ -1024,9 +1024,8 @@ impl Launcher {
          let (name, how) = self.who_plays();
          let face = self.accounts.selected().map(|a| a.uuid.clone());
          let open = self.account_menu;
@@ -465,7 +465,7 @@ index f9b2544..70d39d1 100644
          let chip =
              div()
                  .id("account")
-@@ -1075,8 +1074,12 @@ impl Launcher {
+@@ -1088,8 +1087,12 @@ impl Launcher {
              .child(keyboard(chip, &t))
              .children(self.glass_account_menu(cx));
  
@@ -717,10 +717,10 @@ index e9bd43f..2104183 100644
 +    }
  }
 diff --git a/launcher/src/glass_instance.rs b/launcher/src/glass_instance.rs
-index d515766..cdc70e7 100644
+index 014bce5..964f5fb 100644
 --- a/launcher/src/glass_instance.rs
 +++ b/launcher/src/glass_instance.rs
-@@ -776,6 +776,10 @@ impl Launcher {
+@@ -780,6 +780,10 @@ impl Launcher {
  }
  
  /// The release a native build started from, read once per build: a new build has a new tag.
@@ -731,7 +731,7 @@ index d515766..cdc70e7 100644
  fn native_base(tag: &str) -> Option<String> {
      thread_local! {
          static BASES: std::cell::RefCell<std::collections::HashMap<String, Option<String>>> =
-@@ -785,7 +789,11 @@ fn native_base(tag: &str) -> Option<String> {
+@@ -789,7 +793,11 @@ fn native_base(tag: &str) -> Option<String> {
          bases
              .borrow_mut()
              .entry(tag.to_string())
@@ -745,45 +745,34 @@ index d515766..cdc70e7 100644
      })
  }
 diff --git a/launcher/src/glass_sheet.rs b/launcher/src/glass_sheet.rs
-index 458d43e..088140a 100644
+index d52c0d7..cfda9a2 100644
 --- a/launcher/src/glass_sheet.rs
 +++ b/launcher/src/glass_sheet.rs
-@@ -236,13 +236,23 @@ impl Launcher {
+@@ -235,7 +235,18 @@ impl Launcher {
+                 None => java.minecraft.clone(),
              },
-             // An instance that keeps no version of its own plays the latest, unless Use held
-             // the launcher's version on an older one: then it says which.
--            None if instance.version.is_none() && self.version_of(instance).is_some() => match self
--                .held_version()
--                .filter(|_| instance.channel == Channel::Nightly)
--            {
--                Some(tag) => self.version_name(tag),
--                None => tr("Latest version").to_string(),
--            },
-+            None if instance.version.is_none() && self.version_of(instance).is_some() => {
-+                if let Some(tag) = self
-+                    .held_version()
-+                    .filter(|_| instance.channel == Channel::Nightly)
-+                {
-+                    self.version_name(tag)
-+                } else if !horizon_launcher::backend::self_update_allowed() {
-+                    // No upstream to follow: "latest" would name nothing, so the head names the
-+                    // build the package carries, as the release tag does.
-+                    self.settings
-+                        .selected
-+                        .clone()
-+                        .unwrap_or_else(|| tr("Latest version").to_string())
-+                } else {
-+                    tr("Latest version").to_string()
-+                }
-+            }
-             None => self.version_of(instance).map_or_else(
-                 || tr("No version installed").to_string(),
+             None => instance.version.as_deref().map_or_else(
+-                || tr("Latest version").to_string(),
++                || {
++                    if !horizon_launcher::backend::self_update_allowed() {
++                        // No upstream to follow: "latest" would name nothing, so the head names
++                        // the build the package carries, as the release tag does.
++                        self.settings
++                            .selected
++                            .clone()
++                            .unwrap_or_else(|| tr("Latest version").to_string())
++                    } else {
++                        tr("Latest version").to_string()
++                    }
++                },
                  |tag| self.version_label(tag),
+             ),
+         }
 diff --git a/launcher/src/glass_versions.rs b/launcher/src/glass_versions.rs
-index 2db7cb6..55559d0 100644
+index 42e7d8c..34e82b0 100644
 --- a/launcher/src/glass_versions.rs
 +++ b/launcher/src/glass_versions.rs
-@@ -678,10 +678,13 @@ impl Launcher {
+@@ -660,10 +660,13 @@ impl Launcher {
              for tag in tags {
                  let mut line = Vec::new();
                  if let Some(about) = native_mods::about(&tag) {
@@ -915,7 +904,7 @@ index 0000000..0e60bdf
 +    }
 +}
 diff --git a/launcher/src/launcher_render.rs b/launcher/src/launcher_render.rs
-index af3c5da..bc57022 100644
+index bcfe43a..46631bc 100644
 --- a/launcher/src/launcher_render.rs
 +++ b/launcher/src/launcher_render.rs
 @@ -54,6 +54,7 @@ impl Render for Launcher {
@@ -927,10 +916,10 @@ index af3c5da..bc57022 100644
          self.settings_query_focused = self.settings_query_focus.is_focused(window);
          let size = window.viewport_size();
 diff --git a/launcher/src/launcher_setup.rs b/launcher/src/launcher_setup.rs
-index 4f946bb..580096f 100644
+index 4e302ed..9f5ad20 100644
 --- a/launcher/src/launcher_setup.rs
 +++ b/launcher/src/launcher_setup.rs
-@@ -184,6 +184,9 @@ impl Launcher {
+@@ -195,6 +195,9 @@ impl Launcher {
              args_input: line_edit::LineEdit::new(settings.game_args.clone(), 1024, 38),
              args_focused: false,
              args_focus: cx.focus_handle(),
@@ -940,7 +929,7 @@ index 4f946bb..580096f 100644
              proxy_input: line_edit::LineEdit::new(
                  settings.proxy.clone().unwrap_or_default(),
                  256,
-@@ -517,7 +520,8 @@ impl Launcher {
+@@ -577,7 +580,8 @@ impl Launcher {
      }
  
      pub(crate) fn launcher_download_available(&self) -> bool {
@@ -951,18 +940,18 @@ index 4f946bb..580096f 100644
  
      pub(crate) fn update_launcher(&mut self, release: Release) {
 diff --git a/launcher/src/main.rs b/launcher/src/main.rs
-index 8a8494a..947e74f 100644
+index 7d7d5fc..860fd39 100644
 --- a/launcher/src/main.rs
 +++ b/launcher/src/main.rs
-@@ -29,6 +29,7 @@ mod export_page;
- mod frame;
+@@ -30,6 +30,7 @@ mod frame;
  mod game_tools;
+ mod gamepad;
  mod github_mods_page;
 +mod horizon_bundle;
  mod glass_account;
  mod glass_home;
  mod glass_home_lists;
-@@ -519,6 +520,10 @@ struct Launcher {
+@@ -551,6 +552,10 @@ struct Launcher {
      args_input: line_edit::LineEdit,
      args_focused: bool,
      args_focus: FocusHandle,
@@ -973,7 +962,7 @@ index 8a8494a..947e74f 100644
      /// Settings' Proxy field, the same way (`proxy`).
      proxy_input: line_edit::LineEdit,
      proxy_focused: bool,
-@@ -692,6 +697,8 @@ fn menus() -> Vec<Menu> {
+@@ -722,6 +727,8 @@ fn menus() -> Vec<Menu> {
  mod startup;
  
  fn main() {
@@ -983,10 +972,10 @@ index 8a8494a..947e74f 100644
  }
  
 diff --git a/launcher/src/native_mods.rs b/launcher/src/native_mods.rs
-index 32bd57d..68c4409 100644
+index b38caaa..e27d967 100644
 --- a/launcher/src/native_mods.rs
 +++ b/launcher/src/native_mods.rs
-@@ -886,10 +886,14 @@ fn about_in(dir: &Path) -> Option<About> {
+@@ -943,10 +943,14 @@ fn about_in(dir: &Path) -> Option<About> {
  
  /// The newest installed release or Nightly in `installed` (newest first).
  /// Installed native clients retain their base's prepared data even when not selected.

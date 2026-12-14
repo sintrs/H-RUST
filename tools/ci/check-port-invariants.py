@@ -211,13 +211,17 @@ def main() -> int:
         need(
             "installed() still keys on the marker file",
             backend,
-            r"\.filter\(\|e\| e\.path\(\)\.join\(COMPLETE\)\.exists\(\)\)",
+            # 0.2.109 refactored installed() through installed_checked_in; the marker is now
+            # tested with try_exists() on each entry instead of an earlier .filter(). Both mean
+            # "the folder holds .installed", which is all horizon_bundle needs.
+            r"\.path\(\)\.join\(COMPLETE\)\.(?:exists|try_exists)\(\)",
             "a version counts as installed only by this file; horizon_bundle writes exactly it",
         )
         need(
             "Settings still has `selected` and `install_new_versions`",
             settings_text,
-            r"pub struct Settings \{\s*\n\s*pub selected: Option<String>,",
+            # Selected gained a doc comment in 0.2.109; allow comments between the brace and it.
+            r"pub struct Settings \{\s*\n(?:\s*///[^\n]*\n)*\s*pub selected: Option<String>,",
             "horizon_bundle sets both on first start",
         )
         need(
