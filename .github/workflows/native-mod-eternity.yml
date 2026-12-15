@@ -31,8 +31,8 @@ on:
         description: '装哪个 release tag；7ec3f5b 只存在于滚动 tag nightly'
         default: nightly
       launcher_tag:
-        description: '提供 native-build 的官方启动器 tag'
-        default: launcher@0.2.109
+        description: '提供 native-build 的官方启动器 tag（0.2.110 起容忍 SDK 索引里的未知 asset kind）'
+        default: launcher@0.2.110
       release_tag:
         description: '另发的 tag（留空 = 滚动 native-mod-eternity；给值则新建 Release，不动旧的）'
         required: false
@@ -59,7 +59,7 @@ jobs:
       INSTALL_TAG: ${{ inputs.install_tag }}
       # 只在 install_tag 留空时当兜底装哪个 tag；写 nightly 才与 pin 对齐
       NIGHTLY_TAG: nightly
-      LAUNCHER_TAG: ${{ inputs.launcher_tag || 'launcher@0.2.109' }}
+      LAUNCHER_TAG: ${{ inputs.launcher_tag || 'launcher@0.2.110' }}
       COMPAT_FILE: none       # 仓库没有 compatibility.json
       PROJECT_SOURCE: repo    # 没有 tools/package.py，仓库根就是可编的 crate
       LOD_PATCH: off          # 补丁是 minimap 专用的
