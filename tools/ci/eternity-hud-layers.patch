@@ -1,0 +1,26 @@
+diff --git a/horizon-mod.toml b/horizon-mod.toml
+--- a/horizon-mod.toml
++++ b/horizon-mod.toml
+@@ -42,9 +42,9 @@
+ [[native.mixin]]
+ id = "hud_layers"
+-target = "horizon_client::game::Game::hud_layers"
+-kind = "RETURN"
++target = "horizon_client::game::Game::hud_layers_into"
++kind = "HEAD"
+ helper = "src/mixins/hud_layers.rs"
+ bindings = [
+   { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+-  { name = "batch", ty = "HudBatch", value = "$value" },
++  { name = "batch", ty = "&mut HudBatch", value = "batch" },
+ ]
+diff --git a/src/mixins/hud_layers.rs b/src/mixins/hud_layers.rs
+--- a/src/mixins/hud_layers.rs
++++ b/src/mixins/hud_layers.rs
+@@ -1,4 +1,3 @@
+-fn on_hud_layers(game: &mut Game<'_>, mut batch: HudBatch) -> HudBatch {
+-    crate::game::eternity_world_map_bridge::on_hud_layers(game, &mut batch);
+-    batch
++fn on_hud_layers_into(game: &mut Game<'_>, batch: &mut HudBatch) {
++    crate::game::eternity_world_map_bridge::on_hud_layers(game, batch);
+ }

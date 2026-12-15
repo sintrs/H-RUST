@@ -63,6 +63,8 @@ jobs:
       COMPAT_FILE: none       # 仓库没有 compatibility.json
       PROJECT_SOURCE: repo    # 没有 tools/package.py，仓库根就是可编的 crate
       LOD_PATCH: off          # 补丁是 minimap 专用的
+      # 上游 12-13 把 hud_layers 拆成 hud_layers_into，v0.1.2 的 RETURN mixin 挂不上。
+      EXTRA_PATCH: tools/ci/eternity-hud-layers.patch
       NATIVE_MOD_LABEL: Eternity world map   # 离线包 PLAY-OFFLINE.txt 里怎么称呼这个 mod
       WORK: ${{ github.workspace }}/build/native-mod-eternity
     steps:

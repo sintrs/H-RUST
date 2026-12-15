@@ -24,6 +24,8 @@
 #                   .so 里嵌了构建哈希目录名，换机器必然不同）
 #   PORT_PATCH       LOD 移植补丁，默认 tools/ci/native-mod-lod-surface.patch
 #                    只有 target 版本的 lod.rs 已经是 span 压缩的 TileColumns 时才打
+#   EXTRA_PATCH      另外给 mod 源码打的补丁（仓库内路径或绝对路径），在改 pin 之后、
+#                    编译之前应用一次；用于适配上游 API 变化，打过留 .extra-patch 标记
 #
 # 不需要 Minecraft、不需要 Java、不需要账号：native-build 要的“已准备”只是一个清单文件，
 # 见第 5 步。编译只读 SDK 的 rmeta 与 mod 源码，818 MB 的游戏资源只供运行游戏用。
@@ -157,6 +159,24 @@ PY
   NIGHTLY_VERSION=$PIN_NIGHTLY
 fi
 INSTALLED=$NIGHTLY_VERSION
+
+# 某些 mod 需要跟着上游 API 改源码（比如 mixin 目标被挪走）。这里在改完 pin 之后统一
+# 应用一次，幂等标记避免同一次 WORK 里重复打。只影响 MODDIR，不动仓库源码。
+if [ -n "${EXTRA_PATCH:-}" ]; then
+  case "$EXTRA_PATCH" in
+    /*) EXTRA_PATCH_FILE=$EXTRA_PATCH ;;
+    *)  EXTRA_PATCH_FILE=$ROOT/$EXTRA_PATCH ;;
+  esac
+  [ -f "$EXTRA_PATCH_FILE" ] || die "找不到 EXTRA_PATCH：$EXTRA_PATCH_FILE"
+  if [ -f "$MODDIR/.extra-patch" ]; then
+    echo "  额外补丁已应用过：${EXTRA_PATCH##*/}"
+  else
+    ( cd "$MODDIR" && patch -p1 --batch --forward -i "$EXTRA_PATCH_FILE" ) || \
+      die "额外补丁打不上：$EXTRA_PATCH_FILE"
+    : > "$MODDIR/.extra-patch"
+    echo "  已应用额外补丁：${EXTRA_PATCH##*/}"
+  fi
+fi
 
 step "4/9 装 pinned nightly（隔离家目录，不碰已有的）"
 export HORIZON_LAUNCHER_HOME=$WORK/home-launcher
