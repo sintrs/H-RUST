@@ -17,6 +17,10 @@ on:
         description: '忽略 state，按当前上游 nightly 强制重建一次'
         type: boolean
         default: false
+      release_tag:
+        description: '另发的 tag（留空 = 滚动 nightly-offline；给值则新建 Release，不动旧的）'
+        required: false
+        default: ''
 
 # Releases are written through the contents permission (there is no `releases` scope);
 # gh release create/upload/edit all need it.
@@ -188,12 +192,17 @@ jobs:
       - name: Publish the offline package
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          # One rolling release, not one per nightly: the body says which build the asset
-          # is, and every run replaces the asset. The repository page keeps two entries in
-          # total instead of a hundred, and the old package is never a stale download.
-          TAG=nightly-offline
+          # Empty release_tag: one rolling release, every run replaces its asset.
+          # An explicit tag publishes a separate Release and leaves the rolling one,
+          # including its old asset, exactly as it was.
+          TAG="${RELEASE_TAG:-nightly-offline}"
+          if [[ -n "$RELEASE_TAG" ]] && gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::release tag $TAG already exists; pick another or leave release_tag empty"
+            exit 1
+          fi
           NAME="Horizon offline (Linux x86_64)"
           NOTE="Built from upstream nightly ${VERSION_TAG} (${NIGHTLY_COMMIT}). Game package copied verbatim; launcher compiled from the same source with the offline account patch."
           ASSET="$PACKAGE_ASSET"
