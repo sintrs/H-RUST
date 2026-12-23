@@ -1,12 +1,12 @@
 {
   "nightly": {
-    "date": "2026-12-20",
-    "commit": "c666da0ce8ba97d5542e9d321d40f9df10455e29",
-    "short": "c666da0",
-    "tag": "nightly-source/2026-12-20-c666da0",
-    "published_at": "2026-12-20T02:56:06Z"
+    "date": "2026-12-23",
+    "commit": "fe2aeab55844548807f4d4569ef6d4eae54906b1",
+    "short": "fe2aeab",
+    "tag": "nightly-source/2026-12-23-fe2aeab",
+    "published_at": "2026-12-23T20:57:21Z"
   },
   "launcher": "launcher@0.2.117",
-  "version_tag": "nightly-2026-12-20-c666da0",
-  "updated_at": "2026-12-23T16:59:50+00:00"
+  "version_tag": "nightly-2026-12-23-fe2aeab",
+  "updated_at": "2026-12-23T21:52:50+00:00"
 }
